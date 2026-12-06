@@ -10,7 +10,7 @@ require (
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/go-webauthn/webauthn v0.18.2
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/tus/tusd/v2 v2.10.3
+	github.com/tus/tusd/v2 v2.10.4
 	golang.org/x/crypto v0.59.0
 	golang.org/x/exp v0.0.0-20261124000051-d6646c509b6d
 	golang.org/x/image v0.48.0
