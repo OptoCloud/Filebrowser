@@ -246,24 +246,53 @@ func (s *Service) scanKeyframes(ctx context.Context, path string, index int) ([]
 		return append([]string{"-v", "error", "-select_streams", strconv.Itoa(index),
 			"-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"}, headerProbeArgs(input)...)
 	})
-	out, err := run(cmd)
+	// ffprobe writes a line per packet, which for a file of many small
+	// packets is far more than the file: it is read as it comes, keeping
+	// only the keyframes, and of those no more than a playable file has.
+	var stderr bytes.Buffer
+	cmd.Stderr = &limitedBuffer{max: 8 << 10, buf: &stderr}
+	out, err := cmd.StdoutPipe()
 	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("%w: keyframe scan: %v", ErrConvert, err)
 	}
 	var kf []float64
-	sc := bufio.NewScanner(bytes.NewReader(out))
+	tooMany := false
+	sc := bufio.NewScanner(out)
 	for sc.Scan() {
 		ts, flags, ok := strings.Cut(sc.Text(), ",")
 		if !ok || !strings.HasPrefix(flags, "K") {
 			continue
 		}
 		if t, err := strconv.ParseFloat(ts, 64); err == nil {
+			if len(kf) >= maxKeyframes {
+				tooMany = true
+				cancel()
+				break
+			}
 			kf = append(kf, t)
 		}
+	}
+	_, _ = io.Copy(io.Discard, out) // let ffprobe finish
+	err = cmd.Wait()
+	if tooMany {
+		return nil, fmt.Errorf("%w: keyframe scan: more than %d keyframes", ErrConvert, maxKeyframes)
+	}
+	if err == nil {
+		err = sc.Err()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: keyframe scan: %v: %s", ErrConvert, err, bytes.TrimSpace(stderr.Bytes()))
 	}
 	sort.Float64s(kf)
 	return kf, nil
 }
+
+// maxKeyframes bounds the keyframes of a file played as live HLS: a day of
+// video with a keyframe every quarter second.
+const maxKeyframes = 4 * 86400
 
 // HLSPlaylist returns the media playlist. segURL and initURL give the
 // (relative) URLs of the segments and the initialization section.
