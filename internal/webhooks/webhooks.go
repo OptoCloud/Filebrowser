@@ -63,23 +63,26 @@ type Dispatcher struct {
 	Store *store.Store
 	Keys  *auth.Keys
 
-	queue  chan delivery
-	client *http.Client
+	queue chan delivery
+	// public and private are the clients of hooks that may not and may
+	// reach private addresses. They are apart so that a connection one opened
+	// is never reused by the other: the address is checked when dialing.
+	public, private *http.Client
 }
 
-type privateKey struct{}
-
 func New(st *store.Store, keys *auth.Keys) *Dispatcher {
-	d := &Dispatcher{Store: st, Keys: keys, queue: make(chan delivery, 1000)}
+	return &Dispatcher{Store: st, Keys: keys, queue: make(chan delivery, 1000), public: newClient(false), private: newClient(true)}
+}
+
+func newClient(private bool) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	// The check is on the address being connected to, after the name was
 	// resolved, so a name cannot be pointed somewhere else between a check
 	// and the connection.
-	dialer.ControlContext = func(ctx context.Context, _, address string, _ syscall.RawConn) error {
-		private, _ := ctx.Value(privateKey{}).(bool)
+	dialer.ControlContext = func(_ context.Context, _, address string, _ syscall.RawConn) error {
 		return CheckAddress(address, private)
 	}
-	d.client = &http.Client{
+	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
 			DialContext: dialer.DialContext, Proxy: nil, MaxIdleConns: 10, IdleConnTimeout: time.Minute,
@@ -88,8 +91,27 @@ func New(st *store.Store, keys *auth.Keys) *Dispatcher {
 		// A redirect could lead where the address check would not have let the hook point.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return d
 }
+
+// Prefixes of IPv6 addresses that carry an IPv4 address in their last 32
+// bits (NAT64) or in bits 16 to 48 (6to4), which a gateway may route to that
+// IPv4 address; and others that translate to IPv4 in ways not worth decoding.
+var (
+	nat64     = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFour = netip.MustParsePrefix("2002::/16")
+	opaque    = []netip.Prefix{
+		netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64
+		netip.MustParsePrefix("2001::/32"),      // Teredo
+		netip.MustParsePrefix("::/96"),          // IPv4-compatible (deprecated)
+	}
+	reserved4 = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"), // CGNAT
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+)
 
 // CheckAddress reports whether a webhook may connect to address (ip:port).
 // Only an administrator's hooks may reach private, loopback and link-local
@@ -107,11 +129,35 @@ func CheckAddress(address string, private bool) error {
 	if private {
 		return nil
 	}
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
-	if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || cgnat.Contains(a) {
+	if !public(a) {
 		return errors.New("webhooks to private addresses are for administrators")
 	}
 	return nil
+}
+
+// public reports whether a is outside the server's own network, also when
+// it is an IPv6 address that stands for an IPv4 one.
+func public(a netip.Addr) bool {
+	b := a.As16()
+	switch {
+	case a.Is4():
+		for _, p := range reserved4 {
+			if p.Contains(a) {
+				return false
+			}
+		}
+	case nat64.Contains(a):
+		return public(netip.AddrFrom4([4]byte(b[12:16])))
+	case sixToFour.Contains(a):
+		return public(netip.AddrFrom4([4]byte(b[2:6])))
+	default:
+		for _, p := range opaque {
+			if p.Contains(a) {
+				return false
+			}
+		}
+	}
+	return !a.IsLoopback() && !a.IsPrivate() && !a.IsLinkLocalUnicast() && !a.IsUnspecified() && !a.IsMulticast()
 }
 
 // CheckURL validates the address of a new webhook.
@@ -227,7 +273,6 @@ func Sign(secret []byte, timestamp string, body []byte) string {
 }
 
 func (d *Dispatcher) post(ctx context.Context, dl delivery, secret []byte) (int, error) {
-	ctx = context.WithValue(ctx, privateKey{}, dl.private)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, dl.hook.URL, bytes.NewReader(dl.body))
 	if err != nil {
 		return 0, err
@@ -239,7 +284,11 @@ func (d *Dispatcher) post(ctx context.Context, dl delivery, secret []byte) (int,
 	req.Header.Set("X-Fb-Delivery", dl.id)
 	req.Header.Set("X-Fb-Timestamp", ts)
 	req.Header.Set("X-Fb-Signature", Sign(secret, ts, dl.body))
-	res, err := d.client.Do(req)
+	client := d.public
+	if dl.private {
+		client = d.private
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		// Without the address: it is the hook's own, and may hold a secret of the receiver.
 		var ue *url.Error

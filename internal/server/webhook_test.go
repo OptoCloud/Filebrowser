@@ -131,6 +131,11 @@ func TestWebhookAddresses(t *testing.T) {
 		"127.0.0.1:80": false, "10.0.0.1:443": false, "192.168.1.5:8000": false, "172.20.0.2:80": false,
 		"169.254.169.254:80": false, "100.64.1.1:443": false, "[::1]:443": false, "[fd00::1]:443": false,
 		"[fe80::1]:443": false, "[::ffff:10.0.0.1]:443": false,
+		// IPv6 that a NAT64 or 6to4 gateway routes to the IPv4 address within.
+		"[64:ff9b::a00:1]:443": false, "[64:ff9b::7f00:1]:443": false, "[64:ff9b::5db8:d822]:443": true,
+		"[2002:a00:1::1]:443": false, "[2002:5db8:d822::1]:443": true,
+		"[64:ff9b:1::a00:1]:443": false, "[2001:0:4136:e378::1]:443": false, "[::a00:1]:443": false,
+		"198.18.0.1:443": false, "192.0.0.8:443": false,
 	} {
 		if err := webhooks.CheckAddress(addr, false); (err == nil) != public {
 			t.Errorf("CheckAddress(%s) for a user: %v", addr, err)
