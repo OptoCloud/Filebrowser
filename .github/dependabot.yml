@@ -12,6 +12,10 @@ updates:
     cooldown: { default-days: 7 }
     groups:
       npm: { patterns: ["*"] }
+    ignore:
+      # SvelteKit and svelte-check take TypeScript ^6 or ^7.1, not 7.0.
+      - dependency-name: typescript
+        versions: ["7.0.x"]
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }
