@@ -48,7 +48,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		resp["r2_threshold"] = s.cfg.R2.Threshold
 	}
 	if id.User.QuotaBytes > 0 {
-		resp["usage_bytes"] = s.files.Usage(r.Context(), id.User.ID, id.Access)
+		resp["usage_bytes"] = s.files.Usage(r.Context(), id.User)
 	}
 	httpx.JSON(w, http.StatusOK, resp)
 }

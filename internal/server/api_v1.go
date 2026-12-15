@@ -49,7 +49,7 @@ func (s *Server) handlePutFile(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "the path must name the file")
 		return
 	}
-	final, n, err := s.uploads.Put(r.Context(), httpx.IdentityFrom(r.Context()), files.Parent(p), files.Base(p), r.Body)
+	final, n, err := s.uploads.Put(r.Context(), httpx.IdentityFrom(r.Context()), files.Parent(p), files.Base(p), r.Body, r.ContentLength)
 	if err != nil {
 		uploadError(w, r, err)
 		return
@@ -98,7 +98,7 @@ func (s *Server) handlePostUpload(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		final, n, err := s.uploads.Put(ctx, id, d, name, part)
+		final, n, err := s.uploads.Put(ctx, id, d, name, part, -1)
 		if err != nil {
 			uploadError(w, r, err)
 			return

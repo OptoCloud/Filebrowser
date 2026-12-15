@@ -18,6 +18,9 @@ type Service struct {
 	usageMu  sync.Mutex
 	usage    map[int64]usageEntry
 	reserved map[string]reservation // in-flight uploads by upload ID
+	// gen counts, per user, the changes to what is stored or reserved, so
+	// that a usage total computed across one is known to be stale.
+	gen map[int64]uint64
 }
 
 type reservation struct {
@@ -31,7 +34,7 @@ type usageEntry struct {
 }
 
 func NewService(fsys *FS, st *store.Store) *Service {
-	return &Service{FS: fsys, Store: st, usage: map[int64]usageEntry{}, reserved: map[string]reservation{}}
+	return &Service{FS: fsys, Store: st, usage: map[int64]usageEntry{}, reserved: map[string]reservation{}, gen: map[int64]uint64{}}
 }
 
 // Need checks that a has at least want on p. Paths with no access at all are
@@ -241,20 +244,24 @@ func (s *Service) PurgeOlderThan(ctx context.Context, cutoff time.Time) (int, er
 
 // Usage returns the bytes stored in the user's writable grants plus the
 // user's trash (until it is purged, deleting frees no space), cached for a
-// few minutes. It is used for the optional per-user quota.
-func (s *Service) Usage(ctx context.Context, userID int64, a *Access) int64 {
+// few minutes. It is used for the optional per-user quota, so it counts by
+// the user's own grants: never by the narrower access of a token or a link,
+// which would leave out what the user stores elsewhere.
+func (s *Service) Usage(ctx context.Context, u *store.User) int64 {
 	s.usageMu.Lock()
-	e, ok := s.usage[userID]
+	e, ok := s.usage[u.ID]
+	gen := s.gen[u.ID]
 	s.usageMu.Unlock()
 	if ok && time.Since(e.at) < 5*time.Minute {
 		return e.bytes
 	}
 	var total int64
 	var roots []string
-	if a.Admin {
+	if u.IsAdmin() {
 		roots = []string{""}
-	} else {
-		for _, g := range a.Grants {
+	} else if s.Store != nil {
+		grants, _ := s.Store.Grants(ctx, u.ID)
+		for _, g := range grants {
 			if g.Permission == "write" {
 				roots = append(roots, g.Path)
 			}
@@ -273,11 +280,15 @@ func (s *Service) Usage(ctx context.Context, userID int64, a *Access) int64 {
 		}
 	}
 	if s.Store != nil {
-		trashed, _ := s.Store.TrashBytes(ctx, userID)
+		trashed, _ := s.Store.TrashBytes(ctx, u.ID)
 		total += trashed
 	}
 	s.usageMu.Lock()
-	s.usage[userID] = usageEntry{bytes: total, at: time.Now()}
+	// An upload placed while the tree was walked may or may not have been
+	// counted: such a total is not kept.
+	if s.gen[u.ID] == gen {
+		s.usage[u.ID] = usageEntry{bytes: total, at: time.Now()}
+	}
 	s.usageMu.Unlock()
 	return total
 }
@@ -286,6 +297,7 @@ func (s *Service) Usage(ctx context.Context, userID int64, a *Access) int64 {
 func (s *Service) AddUsage(userID, n int64) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
+	s.gen[userID]++
 	if e, ok := s.usage[userID]; ok {
 		e.bytes += n
 		s.usage[userID] = e
@@ -295,30 +307,55 @@ func (s *Service) AddUsage(userID, n int64) {
 func (s *Service) InvalidateUsage(userID int64) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
+	s.gen[userID]++
 	delete(s.usage, userID)
 }
 
-// Reserve records n bytes for an in-flight upload, failing if the user's
-// stored plus reserved bytes would exceed quota (quota <= 0: unlimited).
-func (s *Service) Reserve(ctx context.Context, uploadID string, userID int64, a *Access, n, quota int64) bool {
-	var used int64
-	if quota > 0 {
-		used = s.Usage(ctx, userID, a) // outside the lock: may walk the tree
-	}
-	s.usageMu.Lock()
-	defer s.usageMu.Unlock()
-	if quota > 0 {
-		for _, r := range s.reserved {
-			if r.userID == userID {
-				used += r.bytes
+// Reserve records n bytes for an in-flight upload, failing if u's stored
+// plus reserved bytes would exceed u's quota (none: unlimited).
+func (s *Service) Reserve(ctx context.Context, uploadID string, u *store.User, n int64) bool {
+	_, ok := s.ReserveUpTo(ctx, uploadID, u, n, n)
+	return ok
+}
+
+// ReserveUpTo reserves as much of most bytes as u's quota leaves, for an
+// upload whose size is not known yet, failing if that is less than least.
+// It returns what was reserved.
+func (s *Service) ReserveUpTo(ctx context.Context, uploadID string, u *store.User, least, most int64) (int64, bool) {
+	quota := u.QuotaBytes
+	for attempt := 0; ; attempt++ {
+		var used int64
+		var gen uint64
+		if quota > 0 {
+			s.usageMu.Lock()
+			gen = s.gen[u.ID]
+			s.usageMu.Unlock()
+			used = s.Usage(ctx, u) // outside the lock: may walk the tree
+		}
+		s.usageMu.Lock()
+		// An upload finished meanwhile may have dropped its reservation
+		// without being in used yet: count again.
+		if quota > 0 && s.gen[u.ID] != gen && attempt < 5 {
+			s.usageMu.Unlock()
+			continue
+		}
+		n := most
+		if quota > 0 {
+			for _, r := range s.reserved {
+				if r.userID == u.ID {
+					used += r.bytes
+				}
+			}
+			n = min(most, quota-used)
+			if n < least || n < 0 {
+				s.usageMu.Unlock()
+				return 0, false
 			}
 		}
-		if used+n > quota {
-			return false
-		}
+		s.reserved[uploadID] = reservation{userID: u.ID, bytes: n}
+		s.usageMu.Unlock()
+		return n, true
 	}
-	s.reserved[uploadID] = reservation{userID: userID, bytes: n}
-	return true
 }
 
 // Release drops a reservation. A reservation lasts as long as its upload:
@@ -327,7 +364,10 @@ func (s *Service) Reserve(ctx context.Context, uploadID string, userID int64, a 
 func (s *Service) Release(uploadID string) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
-	delete(s.reserved, uploadID)
+	if r, ok := s.reserved[uploadID]; ok {
+		s.gen[r.userID]++
+		delete(s.reserved, uploadID)
+	}
 }
 
 // RestoreReservation re-records the reservation of an upload found on disk at

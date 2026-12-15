@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -519,11 +520,8 @@ func TestUploadReservationOutlivesRestart(t *testing.T) {
 	if _, err := uploads.New(fsvc, h.srv.shares, h.srv.audit, appOrigin, shareOrigin, 1<<30, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	a, err := files.AccessFor(context.Background(), h.store, u)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fsvc.Reserve(context.Background(), "second", u.ID, a, 80, q) {
+	u.QuotaBytes = q
+	if fsvc.Reserve(context.Background(), "second", u, 80) {
 		t.Fatal("the upload in progress was not reserved after a restart")
 	}
 	// Cleaning up uploads that are not stale releases nothing.
@@ -1007,3 +1005,43 @@ func TestEarlierVersions(t *testing.T) {
 	}
 	expect(t, c.do("GET", "/api/files/versions?path=other/secret.txt", nil), 404)
 }
+
+// A token narrowed to one folder still counts all its user stores against
+// the quota, and cannot touch its user's uploads to other folders.
+func TestTokenScopeQuotaAndUploads(t *testing.T) {
+	h := newHarness(t)
+	u := h.user("pia", "user", store.Grant{Path: "pia", Permission: "write"})
+	q := int64(100)
+	if err := h.store.UpdateUser(context.Background(), u.ID, store.UserUpdate{QuotaBytes: &q}); err != nil {
+		t.Fatal(err)
+	}
+	write(t, h.root, "pia/private/big.bin", strings.Repeat("x", 90))
+	os.MkdirAll(filepath.Join(h.root, "pia", "in"), 0o755)
+	c := h.session(u, time.Minute)
+	mk := map[string]any{"name": "scanner", "paths": []string{"pia/in"}, "caps": []string{"upload"}}
+	tok, _ := decode[map[string]any](t, c.do("POST", "/api/me/tokens", mk))["token"].(string)
+	api := h.app()
+	api.origin = ""
+	api.headers["Authorization"] = "Bearer " + tok
+
+	// What lies outside the token's folder is counted.
+	rec, _ := api.tusUpload("/api/uploads/", "pia/in", "a.bin", strings.Repeat("y", 20))
+	expect(t, rec, http.StatusRequestEntityTooLarge)
+	// A one-request upload is refused before its body is stored.
+	expect(t, api.do("PUT", "/api/v1/files/pia/in/b.bin", []byte(strings.Repeat("y", 20))), http.StatusRequestEntityTooLarge)
+	expect(t, api.do("PUT", "/api/v1/files/pia/in/c.bin", []byte("small")), http.StatusCreated)
+
+	// An upload of the user's to another folder is not the token's.
+	sess := h.login("pia")
+	sess.headers["Tus-Resumable"] = "1.0.0"
+	sess.headers["Upload-Length"] = "3"
+	sess.headers["Upload-Metadata"] = tusMeta("filename", "p.bin", "dir", "pia/private")
+	rec = sess.do("POST", "/api/uploads/", []byte{})
+	expect(t, rec, 201)
+	loc, _ := url.Parse(rec.Header().Get("Location"))
+	api.headers["Tus-Resumable"] = "1.0.0"
+	expect(t, api.do("HEAD", loc.Path, nil), 404)
+	expect(t, api.do("DELETE", loc.Path, nil), 404)
+	expect(t, sess.do("HEAD", loc.Path, nil), 200)
+}
+

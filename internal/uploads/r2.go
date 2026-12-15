@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tushandler "github.com/tus/tusd/v2/pkg/handler"
@@ -62,6 +63,12 @@ type R2 struct {
 	cfg    config.R2
 	store  *store.Store
 	wake   chan struct{}
+
+	// opening is the bytes of uploads being begun that are not yet recorded
+	// as pending, so that uploads begun together cannot all take the same
+	// room in the bucket.
+	roomMu  sync.Mutex
+	opening int64
 
 	// App and Share are the handlers for the app origin (the caller's
 	// identity in the context) and the share origin (X-Share-Token).
@@ -168,6 +175,12 @@ func (r *R2) begin(w http.ResponseWriter, req *http.Request, a *r2Actor) {
 		refuse(w, err)
 		return
 	}
+	if err := r.claimRoom(ctx, in.Size); err != nil {
+		refuse(w, err)
+		return
+	}
+	// Once open has recorded the upload, it counts among the pending ones.
+	defer r.unclaimRoom(in.Size)
 	id := auth.NewToken(16)
 	undo, err := r.reserve(ctx, a, id, in.Size, lim)
 	if err != nil {
@@ -213,20 +226,35 @@ func (r *R2) plan(ctx context.Context, a *r2Actor, in r2Begin) (dir, name string
 	return dir, name, lim, nil
 }
 
-// reserve takes what an upload of size bytes will need: room in the bucket
-// (what it may hold at once is bounded, being what it can cost), the
-// owner's quota and, on a drop link, the link's allowance. undo gives it all
-// back. Errors are rejections.
-func (r *R2) reserve(ctx context.Context, a *r2Actor, id string, size int64, lim shares.Limits) (undo func(), err error) {
+// claimRoom takes room in the bucket for an upload of size bytes that is
+// being begun (what the bucket may hold at once is bounded, being what it can
+// cost), until unclaimRoom. Errors are rejections.
+func (r *R2) claimRoom(ctx context.Context, size int64) error {
+	r.roomMu.Lock()
+	defer r.roomMu.Unlock()
 	pending, err := r.store.R2PendingBytes(ctx)
 	if err != nil {
 		slog.Error("r2 pending", "err", err)
-		return nil, reject(http.StatusInternalServerError, "internal error")
+		return reject(http.StatusInternalServerError, "internal error")
 	}
-	if pending+size > r.cfg.MaxPendingBytes {
-		return nil, reject(http.StatusServiceUnavailable, "too many large uploads are in progress, try again later")
+	if pending+r.opening+size > r.cfg.MaxPendingBytes {
+		return reject(http.StatusServiceUnavailable, "too many large uploads are in progress, try again later")
 	}
-	if !r.u.files.Reserve(ctx, id, a.user.ID, a.access, size, a.user.QuotaBytes) {
+	r.opening += size
+	return nil
+}
+
+func (r *R2) unclaimRoom(size int64) {
+	r.roomMu.Lock()
+	defer r.roomMu.Unlock()
+	r.opening -= size
+}
+
+// reserve takes what an upload of size bytes will need: the owner's quota
+// and, on a drop link, the link's allowance. undo gives it all back. Errors
+// are rejections.
+func (r *R2) reserve(ctx context.Context, a *r2Actor, id string, size int64, lim shares.Limits) (undo func(), err error) {
+	if !r.u.files.Reserve(ctx, id, a.user, size) {
 		return nil, reject(http.StatusRequestEntityTooLarge, "quota exceeded")
 	}
 	if a.share == nil {
@@ -254,10 +282,16 @@ func (r *R2) open(ctx context.Context, up *store.R2Upload) (err error) {
 	return err
 }
 
-// own loads the upload id if it is the actor's and in state.
+// own loads the upload id if it is the actor's and in state. The actor must
+// also still be able to write where it goes: a token of the user's that may
+// write only to one folder cannot touch the user's uploads to another.
 func (r *R2) own(w http.ResponseWriter, req *http.Request, a *r2Actor, id, state string) *store.R2Upload {
 	up, err := r.store.R2Upload(req.Context(), id)
 	if err != nil || up.Owner != a.owner {
+		httpx.Error(w, http.StatusNotFound, "not found")
+		return nil
+	}
+	if _, err := r.u.files.FS.Authorize(a.access, up.DestDir, files.PermWrite); err != nil {
 		httpx.Error(w, http.StatusNotFound, "not found")
 		return nil
 	}

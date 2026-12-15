@@ -25,6 +25,7 @@ import (
 	"filebrowser/internal/files"
 	"filebrowser/internal/httpx"
 	"filebrowser/internal/shares"
+	"filebrowser/internal/store"
 )
 
 const (
@@ -148,12 +149,12 @@ func target(base string, meta tushandler.MetaData) (dir, name string, err error)
 
 // reserve checks the quota and reserves the upload's bytes under a new upload
 // ID, so concurrent uploads cannot together exceed the quota.
-func (u *Uploads) reserve(ev tushandler.HookEvent, a *files.Access, userID, quota int64) (string, error) {
+func (u *Uploads) reserve(ev tushandler.HookEvent, user *store.User) (string, error) {
 	if ev.Upload.SizeIsDeferred {
 		return "", reject(http.StatusBadRequest, "upload length required")
 	}
 	id := auth.NewToken(16)
-	if !u.files.Reserve(ev.Context, id, userID, a, ev.Upload.Size, quota) {
+	if !u.files.Reserve(ev.Context, id, user, ev.Upload.Size) {
 		return "", reject(http.StatusRequestEntityTooLarge, "quota exceeded")
 	}
 	return id, nil
@@ -172,7 +173,7 @@ func (u *Uploads) appCreate(ev tushandler.HookEvent) (tushandler.HTTPResponse, t
 	if err != nil {
 		return tushandler.HTTPResponse{}, tushandler.FileInfoChanges{}, reject(http.StatusForbidden, "forbidden")
 	}
-	uploadID, err := u.reserve(ev, id.Access, id.User.ID, id.User.QuotaBytes)
+	uploadID, err := u.reserve(ev, id.User)
 	if err != nil {
 		return tushandler.HTTPResponse{}, tushandler.FileInfoChanges{}, err
 	}
@@ -203,7 +204,7 @@ func (u *Uploads) shareCreate(ev tushandler.HookEvent) (tushandler.HTTPResponse,
 	if err != nil {
 		return tushandler.HTTPResponse{}, none, err
 	}
-	uploadID, err := u.reserve(ev, res.Access, res.Owner.ID, res.Owner.QuotaBytes)
+	uploadID, err := u.reserve(ev, res.Owner)
 	if err != nil {
 		return tushandler.HTTPResponse{}, none, err
 	}
@@ -326,8 +327,9 @@ var (
 // cannot speak tus (curl, ShareX, a camera). Like a tus upload it is staged
 // on the destination's filesystem, counted against the quota and never
 // overwrites; unlike one it cannot be resumed, and a request body is as
-// large as the proxy in front allows (100 MB behind Cloudflare).
-func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string, body io.Reader) (string, int64, error) {
+// large as the proxy in front allows (100 MB behind Cloudflare). size is the
+// body's length if it is known, else -1.
+func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string, body io.Reader, size int64) (string, int64, error) {
 	if err := files.ValidName(name); err != nil {
 		return "", 0, err
 	}
@@ -336,8 +338,22 @@ func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string,
 	if err != nil {
 		return "", 0, err
 	}
+	if size > u.maxSize {
+		return "", 0, ErrTooLarge
+	}
 	stage, _ := u.files.FS.ReservedDir(dir, "uploads")
 	staged := stage + "/put-" + auth.NewToken(16)
+	// The quota is taken before anything is written, so the staged file is
+	// bounded by it: what the size is not known of may have what is left.
+	least, most := size, size
+	if size < 0 {
+		least, most = 0, u.maxSize
+	}
+	room, ok := u.files.ReserveUpTo(ctx, staged, id.User, least, most)
+	if !ok {
+		return "", 0, ErrQuota
+	}
+	defer u.files.Release(staged)
 	root := u.files.FS.Root()
 	f, err := root.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
 	if err != nil {
@@ -349,21 +365,22 @@ func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string,
 			_ = root.Remove(staged)
 		}
 	}()
-	n, err := io.Copy(f, io.LimitReader(body, u.maxSize+1))
+	n, err := io.Copy(f, io.LimitReader(body, room+1))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return "", 0, err
 	}
-	if n > u.maxSize {
-		return "", 0, ErrTooLarge
-	}
-	// The size is only known now; the reservation covers the move.
-	if !u.files.Reserve(ctx, staged, id.User.ID, id.Access, n, id.User.QuotaBytes) {
+	if n > room {
+		if room >= u.maxSize {
+			return "", 0, ErrTooLarge
+		}
 		return "", 0, ErrQuota
 	}
-	defer u.files.Release(staged)
+	if size >= 0 && n != size {
+		return "", 0, io.ErrUnexpectedEOF
+	}
 	final, err := u.moveIn(staged, dir, name)
 	if err != nil {
 		return "", 0, err
@@ -383,10 +400,12 @@ func fact(info tushandler.FileInfo, key, legacy string) string {
 	return info.MetaData[legacy]
 }
 
-// guard ensures that only the creator of an upload can resume or cancel it.
-func (u *Uploads) guard(next http.Handler, owner func(*http.Request) string) http.Handler {
+// guard ensures that only the creator of an upload can resume or cancel it,
+// and only with access to where it goes: a token of the user's that may
+// write only to one folder cannot touch the user's uploads to another.
+func (u *Uploads) guard(next http.Handler, owner func(*http.Request) (string, *files.Access)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		want := owner(r)
+		want, access := owner(r)
 		if want == "" {
 			httpx.Error(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -407,23 +426,27 @@ func (u *Uploads) guard(next http.Handler, owner func(*http.Request) string) htt
 				httpx.Error(w, http.StatusNotFound, "not found")
 				return
 			}
+			if _, err := u.files.FS.Authorize(access, fact(info, storageDest, legacyDir), files.PermWrite); err != nil {
+				httpx.Error(w, http.StatusNotFound, "not found")
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func (u *Uploads) appOwner(r *http.Request) string {
+func (u *Uploads) appOwner(r *http.Request) (string, *files.Access) {
 	if id := httpx.IdentityFrom(r.Context()); id != nil {
-		return userOwner(id.User.ID)
+		return userOwner(id.User.ID), id.Access
 	}
-	return ""
+	return "", nil
 }
 
-func (u *Uploads) shareOwner(r *http.Request) string {
+func (u *Uploads) shareOwner(r *http.Request) (string, *files.Access) {
 	if res, _ := r.Context().Value(shareCtxKey{}).(*shares.Resolved); res != nil {
-		return shareOwner(res.Share.ID)
+		return shareOwner(res.Share.ID), res.Access
 	}
-	return ""
+	return "", nil
 }
 
 // withShare resolves the share from the token header and checks the password cookie.
