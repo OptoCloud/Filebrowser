@@ -1045,3 +1045,13 @@ func TestTokenScopeQuotaAndUploads(t *testing.T) {
 	expect(t, sess.do("HEAD", loc.Path, nil), 200)
 }
 
+// Without snapshots_dir there are no versions, and a snapshot name is never
+// taken for a folder of live files.
+func TestVersionsWithoutSnapshots(t *testing.T) {
+	h := newHarness(t)
+	h.user("yan", "user", store.Grant{Path: "yan", Permission: "read"})
+	write(t, h.root, "yan/report.txt", "mine")
+	write(t, h.root, "private/yan/report.txt", "not mine")
+	c := h.login("yan")
+	expect(t, c.do("GET", "/api/files/version?path=yan/report.txt&snapshot=private", nil), 404)
+}

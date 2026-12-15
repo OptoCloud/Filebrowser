@@ -129,7 +129,9 @@ func (s *Server) snapshots() []string {
 // Nothing in a snapshot is followed: a link there could lead to what the
 // caller may not read.
 func (s *Server) snapshotFile(snapshot, p string) (string, fs.FileInfo, bool) {
-	if files.ValidComponent(snapshot) != nil || p == "" {
+	// Without snapshots_dir the join below would name a live file under the
+	// folder "snapshot", which the caller was not authorized for.
+	if s.cfg.SnapshotsDir == "" || files.ValidComponent(snapshot) != nil || p == "" {
 		return "", nil, false
 	}
 	full := files.Join(files.Join(s.cfg.SnapshotsDir, snapshot), p)
