@@ -1,0 +1,11 @@
+# Keep the production security profile. Use disposable storage and no host port.
+services:
+  filebrowser:
+    ports: !reset []
+    volumes: !override
+      - type: tmpfs
+        target: /srv/files
+        tmpfs:
+          mode: 01777
+      - data:/var/lib/filebrowser
+      - cache:/var/cache/filebrowser

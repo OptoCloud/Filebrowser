@@ -4,6 +4,8 @@ on:
   push:
     branches: [master]
   pull_request:
+  schedule:
+    - cron: '23 4 * * 1'
   # release.yml runs every check here before it builds anything it would publish.
   workflow_call:
 
@@ -35,6 +37,13 @@ jobs:
           name: web-build
           path: web/build
 
+  deployment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Exercise the shipped Docker sandbox and health check
+        run: bash .github/ci/docker-test.sh
+
   go:
     needs: web
     runs-on: ubuntu-latest
@@ -62,6 +71,10 @@ jobs:
       - run: go vet ./...
       - name: Fuzz path normalization and token permissions
         run: make fuzz
+      - name: Report unreachable functions including test reachability
+        if: github.event_name == 'schedule'
+        run: |
+          go run golang.org/x/tools/cmd/deadcode@v0.51.0 -test ./... | tee -a "$GITHUB_STEP_SUMMARY"
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - name: Test on Debian 13 (deployment target)
