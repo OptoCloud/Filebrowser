@@ -305,142 +305,146 @@
   ondragleave={onDragLeave}
   ondrop={onDrop}
 >
-  <FileToolbar
-    {refresh}
-    {crumbs}
-    bind:query={search.query}
-    bind:this={toolbar}
-    {runSearch}
-    searching={search.searching}
-    readOnly={listing?.permission === 'read'}
-  />
+  <header>
+    <FileToolbar
+      {refresh}
+      {crumbs}
+      bind:query={search.query}
+      bind:this={toolbar}
+      {runSearch}
+      searching={search.searching}
+      readOnly={listing?.permission === 'read'}
+    />
 
-  <div class="actions row" class:more>
-    {#if selection.length}
-      <span class="small"><strong>{selection.length}</strong> selected</span>
-      <button class="small" onclick={downloadSelection}>
-        <Icon name="download" size={16} />Download
-      </button>
-      {#if selection.length === 1 && !selection[0].is_dir && page.data.me?.snapshots}
-        <button class="small" onclick={() => (versionsOf = selection[0])}>Versions</button>
-      {/if}
-      {#if canModifySelection}
-        {#if selection.length === 1}
-          <button
-            class="small"
-            onclick={() => ((renameEntry = selection[0]), (newName = selection[0].name))}
-          >
-            <Icon name="edit" size={16} />Rename
+    <div class="actions row" class:more>
+      {#if selection.length}
+        <span class="small"><strong>{selection.length}</strong> selected</span>
+        <button class="small" onclick={downloadSelection}>
+          <Icon name="download" size={16} />Download
+        </button>
+        {#if selection.length === 1 && !selection[0].is_dir && page.data.me?.snapshots}
+          <button class="small" onclick={() => (versionsOf = selection[0])}>Versions</button>
+        {/if}
+        {#if canModifySelection}
+          {#if selection.length === 1}
+            <button
+              class="small"
+              onclick={() => ((renameEntry = selection[0]), (newName = selection[0].name))}
+            >
+              <Icon name="edit" size={16} />Rename
+            </button>
+            <button class="small" onclick={() => (shareEntry = selection[0])}>
+              <Icon name="share" size={16} />Share
+            </button>
+          {/if}
+          <button class="small" onclick={() => (moveOpen = true)}>
+            <Icon name="move" size={16} />Move
           </button>
-          <button class="small" onclick={() => (shareEntry = selection[0])}>
-            <Icon name="share" size={16} />Share
+          <button class="small danger" onclick={() => (confirmDelete = true)}>
+            <Icon name="trash" size={16} />Delete
           </button>
         {/if}
-        <button class="small" onclick={() => (moveOpen = true)}>
-          <Icon name="move" size={16} />Move
+        <button class="small ghost" onclick={() => clear()}>Clear</button>
+      {:else if writable && results === null}
+        <button class="small primary" onclick={() => fileInput?.click()}>
+          <Icon name="upload" size={16} />Upload
         </button>
-        <button class="small danger" onclick={() => (confirmDelete = true)}>
-          <Icon name="trash" size={16} />Delete
+        <button class="small hide-mobile" onclick={() => dirInput?.click()}>
+          <Icon name="upload" size={16} />Upload folder
+        </button>
+        <button class="small" onclick={() => ((mkdirOpen = true), (newName = ''))}>
+          <Icon name="newfolder" size={16} />New folder
         </button>
       {/if}
-      <button class="small ghost" onclick={() => clear()}>Clear</button>
-    {:else if writable && results === null}
-      <button class="small primary" onclick={() => fileInput?.click()}>
-        <Icon name="upload" size={16} />Upload
-      </button>
-      <button class="small hide-mobile" onclick={() => dirInput?.click()}>
-        <Icon name="upload" size={16} />Upload folder
-      </button>
-      <button class="small" onclick={() => ((mkdirOpen = true), (newName = ''))}>
-        <Icon name="newfolder" size={16} />New folder
-      </button>
-    {/if}
-    {#if showSizes || view === 'grid' || showShareFolder}
-      <button
-        class="icon disclosure"
-        aria-label="More options"
-        aria-expanded={more}
-        onclick={() => (more = !more)}
-      >
-        <Icon name={more ? 'close' : 'more'} size={20} />
-      </button>
-    {/if}
-    {#if showShareFolder}
-      <button
-        class="small extra"
-        onclick={() =>
-          (shareEntry = {
-            name: crumbs.at(-1)?.name ?? 'Home',
-            path,
-            is_dir: true,
-            size: 0,
-            mtime: '',
-          })}
-      >
-        <Icon name="share" size={16} />Share folder
-      </button>
-    {/if}
-    {#if showSizes}
-      <button
-        class="small extra"
-        onclick={loadFolderSizes}
-        title="Adds up what each folder holds; large folders take a while"
-      >
-        {folderSizes && sizesPartial ? 'Keep counting' : 'Folder sizes'}
-      </button>
-    {/if}
-    <span class="spacer"></span>
-    {#if view === 'grid'}
-      <div class="sort extra">
-        <select
-          aria-label="Sort by"
-          value={sortKey}
-          onchange={(e) => setSort(e.currentTarget.value as SortKey)}
+      {#if showSizes || view === 'grid' || showShareFolder}
+        <button
+          class="icon disclosure"
+          aria-label="More options"
+          aria-expanded={more}
+          onclick={() => (more = !more)}
         >
-          <option value="name">Name</option><option value="size">Size</option><option value="mtime">
-            Modified
-          </option>
-        </select>
+          <Icon name={more ? 'close' : 'more'} size={20} />
+        </button>
+      {/if}
+      {#if showShareFolder}
+        <button
+          class="small extra"
+          onclick={() =>
+            (shareEntry = {
+              name: crumbs.at(-1)?.name ?? 'Home',
+              path,
+              is_dir: true,
+              size: 0,
+              mtime: '',
+            })}
+        >
+          <Icon name="share" size={16} />Share folder
+        </button>
+      {/if}
+      {#if showSizes}
+        <button
+          class="small extra"
+          onclick={loadFolderSizes}
+          title="Adds up what each folder holds; large folders take a while"
+        >
+          {folderSizes && sizesPartial ? 'Keep counting' : 'Folder sizes'}
+        </button>
+      {/if}
+      <span class="spacer"></span>
+      {#if view === 'grid'}
+        <div class="sort extra">
+          <select
+            aria-label="Sort by"
+            value={sortKey}
+            onchange={(e) => setSort(e.currentTarget.value as SortKey)}
+          >
+            <option value="name">Name</option><option value="size">Size</option><option
+              value="mtime"
+            >
+              Modified
+            </option>
+          </select>
+          <button
+            class="icon"
+            aria-label={sortAsc ? 'Sort descending' : 'Sort ascending'}
+            onclick={() => setSort(sortKey)}
+          >
+            <Icon name={sortAsc ? 'up' : 'down'} size={16} />
+          </button>
+        </div>
+      {/if}
+      <div class="seg">
         <button
           class="icon"
-          aria-label={sortAsc ? 'Sort descending' : 'Sort ascending'}
-          onclick={() => setSort(sortKey)}
+          class:on={view === 'list'}
+          onclick={() => setView('list')}
+          aria-label="List view"
+          aria-pressed={view === 'list'}
         >
-          <Icon name={sortAsc ? 'up' : 'down'} size={16} />
+          <Icon name="list" size={18} />
+        </button>
+        <button
+          class="icon"
+          class:on={view === 'grid'}
+          onclick={() => setView('grid')}
+          aria-label="Grid view"
+          aria-pressed={view === 'grid'}
+        >
+          <Icon name="grid" size={18} />
         </button>
       </div>
-    {/if}
-    <div class="seg">
       <button
-        class="icon"
-        class:on={view === 'list'}
-        onclick={() => setView('list')}
-        aria-label="List view"
-        aria-pressed={view === 'list'}
+        class="icon details"
+        class:on={details}
+        aria-label="Details pane"
+        title="Details pane"
+        aria-pressed={details}
+        onclick={toggleDetails}
       >
-        <Icon name="list" size={18} />
-      </button>
-      <button
-        class="icon"
-        class:on={view === 'grid'}
-        onclick={() => setView('grid')}
-        aria-label="Grid view"
-        aria-pressed={view === 'grid'}
-      >
-        <Icon name="grid" size={18} />
+        <Icon name="pane" size={18} />
       </button>
     </div>
-    <button
-      class="icon details"
-      class:on={details}
-      aria-label="Details pane"
-      title="Details pane"
-      aria-pressed={details}
-      onclick={toggleDetails}
-    >
-      <Icon name="pane" size={18} />
-    </button>
-  </div>
+  </header>
   <input type="file" multiple hidden bind:this={fileInput} onchange={() => pick(fileInput)} />
   <input
     type="file"
@@ -560,12 +564,30 @@
     flex-direction: column;
     min-width: 0;
   }
-  .actions {
-    gap: 0.3rem;
-    padding: 0.4rem 1rem;
-    min-height: 45px;
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem 0.75rem;
+    padding: 0.62rem 0.85rem;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
+  }
+  .actions {
+    gap: 0.3rem;
+    max-width: 100%;
+  }
+  @media (min-width: 851px) {
+    .actions {
+      margin-left: auto;
+    }
+    .actions .spacer {
+      flex: none;
+      width: 1px;
+      height: 20px;
+      background: var(--border);
+      margin: 0 0.35rem;
+    }
   }
   .actions button.small {
     font-size: 0.83rem;
@@ -637,7 +659,7 @@
     }
     .pane {
       overflow: auto;
-      scrollbar-gutter: stable;
+      scrollbar-width: thin;
       scrollbar-color: var(--border) transparent;
     }
   }
@@ -647,8 +669,11 @@
     }
   }
   @media (max-width: 850px) {
-    .actions {
+    header {
       padding: 0.5rem;
+    }
+    .actions {
+      width: 100%;
     }
     .actions button.small {
       min-height: 36px;

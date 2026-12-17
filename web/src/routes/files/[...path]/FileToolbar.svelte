@@ -112,9 +112,8 @@
   }
   .toolbar {
     gap: 0.3rem;
-    padding: 0.68rem 1rem;
-    background: var(--bg);
-    border-bottom: 1px solid var(--border);
+    flex: 1 1 260px;
+    min-width: 0;
   }
   .up,
   .toolbar button {
@@ -177,7 +176,6 @@
   }
   @media (max-width: 640px) {
     .toolbar {
-      padding: 0.55rem 0.7rem;
       gap: 0.4rem;
     }
     .crumbs {

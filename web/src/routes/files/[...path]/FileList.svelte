@@ -43,7 +43,6 @@
   };
   const ariaSort = (k: SortKey) =>
     sortKey !== k ? undefined : sortAsc ? ('ascending' as const) : ('descending' as const);
-  const folderCount = $derived(entries.filter((e) => e.is_dir).length);
 </script>
 
 <div class="table-wrap">
@@ -79,19 +78,7 @@
     </thead>
     <tbody>
       {#each entries as e, i (e.path)}
-        {#if i === 0 || i === folderCount}
-          <tr class="group">
-            <th colspan="2">
-              {e.is_dir ? 'Folders' : 'Files'} · {e.is_dir
-                ? folderCount
-                : entries.length - folderCount}
-            </th>
-            <td class="kind"></td>
-            <td class="hide-mobile"></td>
-            <td class="hide-mobile"></td>
-          </tr>
-        {/if}
-        <tr class:sel={selected.has(e.path)}>
+        <tr class:firstFile={!e.is_dir && entries[i - 1]?.is_dir} class:sel={selected.has(e.path)}>
           <td class="cb">
             <input
               type="checkbox"
@@ -154,8 +141,7 @@
     z-index: 2;
   }
   .files thead th {
-    background: var(--surface);
-    border-right: 1px solid var(--border);
+    background: var(--bg);
     text-align: left;
   }
   .files th,
@@ -168,14 +154,8 @@
     height: 36px;
     border-bottom: 1px solid var(--border);
   }
-  .files .group th,
-  .files .group td {
-    background: #151724;
-    color: var(--accent);
-    height: 29px;
-    font-size: 0.76rem;
-    letter-spacing: 0.02em;
-    padding-left: 1.05rem;
+  .files .firstFile td {
+    border-top: 1px solid var(--border);
   }
   .files .cb {
     width: 43px;
@@ -242,7 +222,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .files tbody tr:not(.group) {
+  .files tbody tr {
     content-visibility: auto;
     contain-intrinsic-size: auto 34px;
   }
