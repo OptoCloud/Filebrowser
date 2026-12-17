@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { moveTarget } from './listkeys.js';
+import { gridTarget, moveTarget } from './listkeys.js';
 
 describe('moveTarget', () => {
   it('moves one at a time in a list and ignores left and right', () => {
@@ -23,5 +23,30 @@ describe('moveTarget', () => {
     expect(moveTarget('End', 0, 10, 4)).toBe(9);
     expect(moveTarget('a', 0, 10, 4)).toBeNull();
     expect(moveTarget('ArrowDown', 0, 0, 1)).toBeNull();
+  });
+});
+
+describe('gridTarget', () => {
+  const tiles = [
+    [0, 0, 100],
+    [110, 0, 100],
+    [220, 0, 100],
+    [0, 100, 160],
+    [170, 100, 160],
+    [0, 300, 160],
+  ].map(
+    ([left, top, width]) => ({ getBoundingClientRect: () => ({ left, top, width }) }) as HTMLElement
+  );
+  it('crosses sections with different widths and a short last row', () => {
+    expect(gridTarget('ArrowDown', 2, tiles)).toBe(4);
+    expect(gridTarget('ArrowUp', 4, tiles)).toBe(2);
+    expect(gridTarget('ArrowDown', 4, tiles)).toBe(5);
+    expect(gridTarget('ArrowUp', 5, tiles)).toBe(3);
+  });
+  it('stays within the grid and retains linear navigation', () => {
+    expect(gridTarget('ArrowUp', 0, tiles)).toBe(0);
+    expect(gridTarget('ArrowDown', 5, tiles)).toBe(5);
+    expect(gridTarget('ArrowRight', 2, tiles)).toBe(3);
+    expect(gridTarget('End', 0, tiles)).toBe(5);
   });
 });

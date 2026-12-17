@@ -72,7 +72,7 @@
 
 {#if moveOpen}
   <FolderPicker
-    title="Move {selection.length} item{selection.length === 1 ? '' : 's'} toâ€¦"
+    title="Move {selection.length} item{selection.length === 1 ? '' : 's'} to…"
     start={path}
     exclude={selection.filter((e) => e.is_dir).map((e) => e.path)}
     onpick={moveTo}

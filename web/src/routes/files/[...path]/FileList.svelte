@@ -32,6 +32,7 @@
   } = $props();
   const ariaSort = (k: SortKey) =>
     sortKey !== k ? undefined : sortAsc ? ('ascending' as const) : ('descending' as const);
+  const folderCount = $derived(entries.filter((e) => e.is_dir).length);
 </script>
 
 <div class="table-wrap">
@@ -48,23 +49,32 @@
         </th>
         <th aria-sort={ariaSort('name')}>
           <button class="ghost small sort" onclick={() => setSort('name')}>
-            Name {sortKey === 'name' ? (sortAsc ? 'â–²' : 'â–¼') : ''}
+            Name {sortKey === 'name' ? (sortAsc ? '▲' : '▼') : ''}
           </button>
         </th>
         <th class="num hide-mobile" aria-sort={ariaSort('size')}>
           <button class="ghost small sort" onclick={() => setSort('size')}>
-            Size {sortKey === 'size' ? (sortAsc ? 'â–²' : 'â–¼') : ''}
+            Size {sortKey === 'size' ? (sortAsc ? '▲' : '▼') : ''}
           </button>
         </th>
         <th class="hide-mobile" aria-sort={ariaSort('mtime')}>
           <button class="ghost small sort" onclick={() => setSort('mtime')}>
-            Modified {sortKey === 'mtime' ? (sortAsc ? 'â–²' : 'â–¼') : ''}
+            Modified {sortKey === 'mtime' ? (sortAsc ? '▲' : '▼') : ''}
           </button>
         </th>
       </tr>
     </thead>
     <tbody>
       {#each entries as e, i (e.path)}
+        {#if i === 0 || i === folderCount}
+          <tr class="group">
+            <th colspan="4">
+              {e.is_dir ? 'Folders' : 'Files'} · {e.is_dir
+                ? folderCount
+                : entries.length - folderCount}
+            </th>
+          </tr>
+        {/if}
         <tr class:sel={selected.has(e.path)}>
           <td class="cb">
             <input
@@ -106,6 +116,12 @@
 </div>
 
 <style>
+  .files .group th {
+    background: var(--bg);
+    padding: 0.6rem 0.9rem;
+    font-size: 0.8rem;
+    color: var(--accent);
+  }
   .files td,
   .files th {
     padding-top: 0.25rem;

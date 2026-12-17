@@ -1,6 +1,11 @@
 <script lang="ts">
   // A small inline SVG icon set (Material-style paths).
   const paths: Record<string, string> = {
+    shield: 'M12 2 3 6v6q1 7 9 10 8-3 9-10V6zm0 2 7 3v5q-1 5-7 8z',
+    settings:
+      'M10 2h4l.5 3 2 .9 2.6-1.4 2.4 4-2.4 2v3l2.4 2-2.4 4-2.6-1.4-2 .9-.5 3h-4l-.5-3-2-.9-2.6 1.4-2.4-4 2.4-2v-3l-2.4-2 2.4-4 2.6 1.4 2-.9zM12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8',
+    storage: 'M5 4h14l3 10v6H2v-6zm1 2-2 7h16l-2-7zm-2 9v3h16v-3z',
+    logout: 'M3 3h10v2H5v14h8v2H3zm13 4 5 5-5 5-1.4-1.4 2.6-2.6H9v-2h8.2l-2.6-2.6z',
     folder: 'M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z',
     file: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6zm-1 7V3.5L18.5 9H13z',
     image:

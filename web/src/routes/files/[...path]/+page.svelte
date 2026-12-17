@@ -13,7 +13,7 @@
   import { filesHref, previewHref } from '#lib/nav.js';
   import { PREF, loadPref, savePref } from '#lib/prefs.js';
   import { type SortKey, sortEntries } from '#lib/sort.js';
-  import { isTyping, moveTarget, perRow } from '#lib/listkeys.js';
+  import { isTyping, moveTarget, gridTarget } from '#lib/listkeys.js';
   import type { Entry } from '#lib/types.js';
   import type { PageProps } from './$types';
   import { appUploader, filesFromDrop, filesFromInput } from '#lib/upload.svelte.js';
@@ -28,7 +28,7 @@
   const err = $derived(data.loadError);
   let actionErr = $state('');
 
-  let view = $state<'list' | 'grid'>(loadPref(PREF.view, 'list') as 'list' | 'grid');
+  let view = $state<'list' | 'grid'>(loadPref(PREF.view, 'grid') as 'list' | 'grid');
   let sortKey = $state<SortKey>(loadPref(PREF.sortKey, 'name') as SortKey);
   let sortAsc = $state(loadPref(PREF.sortAsc, '1') === '1');
   const { selected, toggle, toggleAll, clear } = createSelection(() => entries);
@@ -152,7 +152,9 @@
     const at = els.indexOf(document.activeElement as HTMLElement);
     const plain = !(ev.ctrlKey || ev.metaKey || ev.altKey);
     const move = plain
-      ? moveTarget(ev.key, at, els.length, view === 'grid' ? perRow(els) : 1)
+      ? view === 'grid'
+        ? gridTarget(ev.key, at, els)
+        : moveTarget(ev.key, at, els.length, 1)
       : null;
     let handled = true;
     if (ev.key === '/') searchInput?.focus();
@@ -287,6 +289,13 @@
     readOnly={listing?.permission === 'read'}
   />
 
+  <div class="heading row">
+    <h1>{crumbs.at(-1)?.name ?? 'My files'}</h1>
+    {#if listing}<span class="muted small">
+        {entries.length}
+        {entries.length === 1 ? 'item' : 'items'}
+      </span>{/if}
+  </div>
   <div class="actions row">
     {#if selection.length}
       <span class="small"><strong>{selection.length}</strong> selected</span>
@@ -420,6 +429,8 @@
     />
   {:else}
     <FileGrid
+      {folderSizes}
+      searching={results !== null}
       {entries}
       {selected}
       {sortKey}
@@ -467,11 +478,19 @@
 
 <style>
   .browser {
-    max-width: 1200px;
+    max-width: 1700px;
     margin: 0 auto;
-    padding: 1rem 1rem 6rem;
+    padding: 1rem clamp(1rem, 3vw, 2.6rem) 6rem;
     min-height: calc(100dvh - 60px);
     position: relative;
+  }
+  .heading {
+    margin: 1.6rem 0 1.2rem;
+    gap: 1rem;
+  }
+  .heading h1 {
+    margin: 0;
+    overflow-wrap: anywhere;
   }
   .actions {
     margin-bottom: 0.75rem;

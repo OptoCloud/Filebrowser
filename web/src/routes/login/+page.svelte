@@ -278,7 +278,10 @@
 
 <style>
   .wrap {
-    min-height: 100vh;
+    min-height: 100dvh;
+    background:
+      radial-gradient(ellipse at 75% 12%, #5446ad44, transparent 53%),
+      radial-gradient(ellipse at 14% 95%, #28518b44, transparent 50%), var(--bg);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -286,8 +289,10 @@
   }
   .login {
     width: 100%;
-    max-width: 360px;
-    padding: 1.5rem;
+    max-width: 410px;
+    box-shadow: var(--shadow);
+    border-radius: 20px;
+    padding: clamp(1.4rem, 4vw, 2.4rem);
   }
   .full {
     width: 100%;
@@ -298,7 +303,8 @@
     display: flex;
     align-items: center;
     gap: 0.4rem;
-    margin: 0 0 0.5rem;
+    margin: 0 0 1.5rem;
+    gap: 0.8rem;
     font-weight: 700;
   }
   .or {

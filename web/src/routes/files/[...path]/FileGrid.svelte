@@ -3,10 +3,14 @@
   import type { Entry } from '#lib/types.js';
   import type { SortKey } from '#lib/sort.js';
   import { qs } from '#lib/api.js';
+  import EntrySections from '#lib/components/EntrySections.svelte';
+  import { formatSize, parentPath } from '#lib/format.js';
   import EntryThumb from '#lib/components/EntryThumb.svelte';
 
   let {
     entries,
+    folderSizes,
+    searching,
     selected,
     sortKey,
     sortAsc,
@@ -16,6 +20,8 @@
     toggle,
   }: {
     entries: Entry[];
+    folderSizes: Record<string, number> | null;
+    searching: boolean;
     selected: ReadonlySet<string>;
     sortKey: SortKey;
     sortAsc: boolean;
@@ -37,11 +43,11 @@
   <button class="small ghost" class:on={sortKey === 'mtime'} onclick={() => setSort('mtime')}>
     Date
   </button>
-  <span>{sortAsc ? 'â–²' : 'â–¼'}</span>
+  <span>{sortAsc ? '▲' : '▼'}</span>
 </div>
-<div class="grid">
-  {#each entries as e, i (e.path)}
-    <div class="tile" class:sel={selected.has(e.path)}>
+<EntrySections {entries}>
+  {#snippet children(e, i)}
+    <div class="tile" class:folder={e.is_dir} class:sel={selected.has(e.path)}>
       <input
         class="tcb"
         type="checkbox"
@@ -57,65 +63,128 @@
         data-sveltekit-reset={e.is_dir ? undefined : 'false'}
         onclick={(ev) => onEntryClick(e, ev)}
       >
-        <EntryThumb entry={e} src={'/api/thumb' + qs({ path: e.path, v: e.mtime })} />
-        <div class="tname">{e.name}</div>
+        <EntryThumb
+          entry={e}
+          size={e.is_dir ? 30 : 52}
+          src={'/api/thumb' + qs({ path: e.path, v: e.mtime })}
+        />
+        <div class="caption">
+          <b>{e.name}</b>
+          {#if searching}<small>{parentPath(e.path) || 'My files'}</small>
+          {:else if !e.is_dir}<small>{formatSize(e.size)}</small>
+          {:else if folderSizes?.[e.name] !== undefined}<small>
+              {formatSize(folderSizes[e.name])}
+            </small>{/if}
+        </div>
       </a>
     </div>
-  {/each}
-</div>
+  {/snippet}
+</EntrySections>
 
 <style>
   .sortbar .on {
     background: var(--accent-soft);
     color: var(--accent);
   }
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-    gap: 0.75rem;
-  }
   .sortbar {
-    margin-bottom: 0.5rem;
+    gap: 0.15rem;
   }
   .tile {
     position: relative;
+    border-radius: 14px;
+    overflow: hidden;
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: var(--radius);
-    overflow: hidden;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 240px;
+  }
+  .tile:hover {
+    border-color: var(--accent);
+    background: var(--surface-2);
   }
   .tile.sel {
     outline: 2px solid var(--accent);
+    background: var(--accent-soft);
+  }
+  .folder {
+    contain-intrinsic-size: auto 76px;
+    --folder-color: #86a8ff;
+  }
+  .folder:nth-child(5n + 2) {
+    --folder-color: #ffc064;
+  }
+  .folder:nth-child(5n + 3) {
+    --folder-color: #ae95ff;
+  }
+  .folder:nth-child(5n + 4) {
+    --folder-color: #56d5bd;
+  }
+  .folder:nth-child(5n) {
+    --folder-color: #ff998b;
   }
   .tcb {
     position: absolute;
-    top: 0.4rem;
-    left: 0.4rem;
-    z-index: 2;
+    right: 0.55rem;
+    top: 0.55rem;
+    z-index: 1;
+    cursor: pointer;
+  }
+  .folder .tcb {
+    top: 50%;
+    transform: translateY(-50%);
+    margin-block: 0;
+  }
+  @media (hover: hover) {
+    .tile:not(:hover, :focus-within, .sel) .tcb {
+      opacity: 0;
+    }
   }
   .tbtn {
     display: block;
-    color: var(--text);
     text-decoration: none;
+    color: var(--text);
+    height: 100%;
   }
   .tbtn:focus-visible {
-    outline-offset: -2px;
+    outline-offset: -3px;
   }
-  .tile {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 190px;
+  .caption {
+    padding: 0.8rem 1rem;
+    min-width: 0;
+    font-size: 0.93rem;
   }
-  .tname {
-    padding: 0.4rem 0.5rem;
-    font-size: 0.85rem;
+  .caption b,
+  .caption small {
+    display: block;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    text-align: left;
+  }
+  .caption b {
+    font-weight: 590;
+  }
+  .caption small {
+    color: var(--muted);
+    margin-top: 0.25rem;
+  }
+  .folder .tbtn {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    min-height: 74px;
+    padding: 0.75rem 2.3rem 0.75rem 1rem;
+  }
+  .folder .caption {
+    padding: 0;
   }
   @media (max-width: 640px) {
-    .grid {
-      grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+    .folder .tbtn {
+      gap: 0.4rem;
+      padding-left: 0.55rem;
+      min-height: 60px;
+    }
+    .caption {
+      padding: 0.65rem;
     }
   }
 </style>

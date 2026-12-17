@@ -10,12 +10,29 @@ export function isTyping(target: HTMLElement): boolean {
   );
 }
 
-/** How many of the elements share the first one's row (1 in a list). */
-export function perRow(els: HTMLElement[]): number {
-  if (!els.length) return 1;
-  const top = els[0].getBoundingClientRect().top;
-  const n = els.findIndex((el) => el.getBoundingClientRect().top > top + 1);
-  return n < 0 ? els.length : n;
+// Folder and file grids have independent column widths. Move to the nearest
+// column in the next visual row, including across a section boundary.
+export function gridTarget(key: string, at: number, els: HTMLElement[]): number | null {
+  if (at < 0 || (key !== 'ArrowUp' && key !== 'ArrowDown'))
+    return moveTarget(key, at, els.length, 2);
+  const delta = key === 'ArrowDown' ? 1 : -1;
+  const origin = els[at].getBoundingClientRect();
+  let i = at + delta;
+  while (els[i] && Math.abs(els[i].getBoundingClientRect().top - origin.top) < 1) i += delta;
+  if (!els[i]) return at;
+  const top = els[i].getBoundingClientRect().top;
+  let best = i,
+    distance = Infinity;
+  for (; els[i]; i += delta) {
+    const rect = els[i].getBoundingClientRect();
+    if (Math.abs(rect.top - top) >= 1) break;
+    const d = Math.abs(rect.left + rect.width / 2 - origin.left - origin.width / 2);
+    if (d < distance) {
+      distance = d;
+      best = i;
+    }
+  }
+  return best;
 }
 
 /**

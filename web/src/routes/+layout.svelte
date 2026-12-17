@@ -2,6 +2,7 @@
   import '../app.css';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
+  import { formatSize } from '#lib/format.js';
   import { logout } from '#lib/api.js';
   import { filesHref } from '#lib/nav.js';
   import { siteName } from '#lib/site.js';
@@ -12,6 +13,7 @@
   let { data, children } = $props();
 
   const me = $derived(data.me);
+  const folders = $derived(page.data.listing?.entries?.filter((e) => e.is_dir).slice(0, 6) ?? []);
   // With an upload bucket on the server, large files go through it.
   $effect(() => {
     appUploader.r2 =
@@ -59,21 +61,29 @@
     <div class="links" id="main-menu" class:open={menuOpen}>
       {#if !me.restricted && !me.must_change_password}
         <a href={filesHref('')} class:active={active('/files')} onclick={() => (menuOpen = false)}>
-          Files
+          <Icon name="folder" /> My files
         </a>
         <a
           href={resolve('/shares')}
           class:active={active('/shares')}
           onclick={() => (menuOpen = false)}
         >
-          Shares
+          <Icon name="share" /> Shares
         </a>
         <a
           href={resolve('/trash')}
           class:active={active('/trash')}
           onclick={() => (menuOpen = false)}
         >
-          Trash
+          <Icon name="trash" /> Trash
+        </a>
+        <span class="caption">Workspace</span>
+        <a
+          href={resolve('/settings')}
+          class:active={active('/settings')}
+          onclick={() => (menuOpen = false)}
+        >
+          <Icon name="settings" />Settings
         </a>
         {#if me.user.role === 'admin'}
           <a
@@ -81,22 +91,47 @@
             class:active={active('/admin')}
             onclick={() => (menuOpen = false)}
           >
-            Admin
+            <Icon name="shield" /> Admin
           </a>
+        {/if}
+        {#if folders.length}
+          <span class="caption">Folders here</span>
+          {#each folders as folder (folder.path)}
+            <a class="folder" href={filesHref(folder.path)} onclick={() => (menuOpen = false)}>
+              <Icon name="folder" size={17} /><span>{folder.name}</span>
+            </a>
+          {/each}
         {/if}
       {/if}
       <span class="spacer"></span>
-      <a
-        href={resolve('/settings')}
-        class:active={active('/settings')}
-        onclick={() => (menuOpen = false)}
-      >
-        {me.user.username}
-      </a>
-      <button class="small" onclick={signOut}>Log out</button>
+      {#if me.user.quota_bytes > 0 && me.usage_bytes !== undefined}
+        <div class="storage">
+          <Icon name="storage" size={16} /> Storage
+          <meter min="0" max={me.user.quota_bytes} value={me.usage_bytes} aria-label="Storage used"
+          ></meter>
+          <div class="muted small">
+            {formatSize(me.usage_bytes)} of {formatSize(me.user.quota_bytes)} used
+          </div>
+        </div>
+      {/if}
+      <div class="account">
+        <a
+          href={resolve('/settings')}
+          class:active={active('/settings')}
+          onclick={() => (menuOpen = false)}
+        >
+          <span class="avatar">{me.user.username.slice(0, 1).toUpperCase()}</span>
+          <span>
+            {me.user.username}<small>{me.user.role === 'admin' ? 'Administrator' : 'Member'}</small>
+          </span>
+        </a>
+        <button class="icon" onclick={signOut} aria-label="Log out" title="Log out">
+          <Icon name="logout" size={18} />
+        </button>
+      </div>
     </div>
   </nav>
-  {@render children()}
+  <div class="workspace">{@render children()}</div>
   <UploadPanel uploader={appUploader} />
 {/if}
 
@@ -104,35 +139,52 @@
 
 <style>
   .top {
-    display: flex;
-    align-items: center;
-    gap: 1rem;
-    padding: 0.5rem 1rem;
     background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    position: sticky;
-    top: 0;
+    border-right: 1px solid var(--border);
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: 228px;
+    display: flex;
+    flex-direction: column;
+    padding: 1.65rem 1rem 1rem;
+    overflow: auto;
     z-index: 30;
   }
-  .brand {
-    display: inline-flex;
+  .workspace {
+    margin-left: 228px;
+  }
+  .brand,
+  .links a,
+  .account {
+    display: flex;
     align-items: center;
-    gap: 0.4rem;
-    font-weight: 700;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+  .brand {
+    padding: 0 0.65rem;
+    margin-bottom: 2.45rem;
     color: var(--text);
+    font-size: 1.35rem;
+    letter-spacing: -0.045em;
+    font-weight: 750;
+    overflow-wrap: anywhere;
   }
   .links {
     display: flex;
-    align-items: center;
-    gap: 0.25rem;
     flex: 1;
+    flex-direction: column;
+    gap: 0.22rem;
   }
   .links a {
-    color: var(--text);
-    padding: 0.35rem 0.6rem;
-    border-radius: var(--radius);
+    color: var(--muted);
+    border-radius: 9px;
+    font-size: 0.93rem;
+    font-weight: 550;
+    padding: 0.78rem 0.9rem;
   }
   .links a:hover {
+    color: var(--text);
     background: var(--surface-2);
     text-decoration: none;
   }
@@ -140,22 +192,97 @@
     color: var(--accent);
     background: var(--accent-soft);
   }
+  .caption {
+    font-size: 0.7rem;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    margin: 1.4rem 0.9rem 0.5rem;
+  }
+  .links .folder span,
+  .account a span:last-child {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .folder :global(svg) {
+    color: #819dff;
+  }
+  .folder:nth-of-type(3n) :global(svg) {
+    color: #ffbb55;
+  }
+  .folder:nth-of-type(3n + 1) :global(svg) {
+    color: #ae94ff;
+  }
+  .account {
+    border-top: 1px solid var(--border);
+    padding-top: 1rem;
+    margin-top: 1rem;
+    gap: 0;
+  }
+  .account a {
+    flex: 1;
+    padding: 0.5rem;
+    color: var(--text);
+  }
+  .avatar {
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  small {
+    display: block;
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .storage {
+    padding: 1rem 0.65rem 0;
+    font-size: 0.87rem;
+  }
+  meter {
+    display: block;
+    width: 100%;
+    margin: 0.45rem 0;
+    accent-color: var(--accent);
+  }
+  meter::-webkit-meter-optimum-value {
+    background: var(--accent);
+  }
   .menu-btn {
     display: none;
-    margin-left: auto;
   }
-  @media (max-width: 700px) {
-    .menu-btn {
-      display: inline-flex;
+  @media (max-width: 850px) {
+    .workspace {
+      margin: 0;
     }
     .top {
-      flex-wrap: wrap;
+      position: sticky;
+      inset: 0 0 auto;
+      width: 100%;
+      padding: 0.8rem;
+      flex-flow: row wrap;
+      justify-content: space-between;
+      align-items: center;
+      max-height: 90dvh;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      margin: 0;
+      max-width: 80%;
+    }
+    .menu-btn {
+      display: flex;
     }
     .links {
       display: none;
       flex-basis: 100%;
-      flex-direction: column;
-      align-items: stretch;
+      padding-top: 0.75rem;
     }
     .links.open {
       display: flex;

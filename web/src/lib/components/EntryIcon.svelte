@@ -16,6 +16,6 @@
     display: inline-flex;
   }
   .ic.dir {
-    color: #e0a526;
+    color: var(--folder-color, #a394ff);
   }
 </style>

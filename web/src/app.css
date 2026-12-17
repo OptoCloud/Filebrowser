@@ -1,54 +1,33 @@
+@font-face {
+  font-family: Inter;
+  src: url('./inter.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
 :root {
-  --bg: #f7f8fa;
-  --surface: #ffffff;
-  --surface-2: #f0f2f5;
-  --border: #dde1e7;
-  --text: #1d232b;
-  --muted: #66707d;
-  --accent: #2563eb;
-  --accent-text: #ffffff;
-  --accent-soft: #e0eaff;
-  --danger: #c62828;
-  --danger-soft: #fdecec;
-  --ok: #2e7d32;
-  --warn: #a15c00;
-  --warn-soft: #fff4e0;
-  --radius: 8px;
-  --shadow: 0 6px 24px rgba(15, 23, 42, 0.14);
-  --overlay: rgba(10, 12, 16, 0.55);
-  font-family:
-    system-ui,
-    -apple-system,
-    'Segoe UI',
-    Roboto,
-    'Helvetica Neue',
-    Arial,
-    sans-serif;
+  --bg: #10111b;
+  --surface: #171925;
+  --surface-2: #212537;
+  --border: #303449;
+  --text: #f1f2fc;
+  --muted: #a4abc3;
+  --accent: #b2a7ff;
+  --accent-text: white;
+  --primary: #6957e1;
+  --accent-soft: #302c56;
+  --danger: #ff8897;
+  --danger-soft: #421e31;
+  --ok: #63dbbd;
+  --warn: #f0b35a;
+  --warn-soft: #3a2f1b;
+  --radius: 12px;
+  --shadow: 0 16px 55px #03051166;
+  --overlay: #030410a6;
+  font-family: Inter, system-ui, sans-serif;
   font-size: 15px;
-  line-height: 1.45;
-  color-scheme: light dark;
+  line-height: 1.5;
+  color-scheme: dark;
 }
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #111418;
-    --surface: #1a1e24;
-    --surface-2: #232830;
-    --border: #313843;
-    --text: #e6e9ee;
-    --muted: #9aa4b2;
-    --accent: #5b8def;
-    --accent-soft: #1f2b44;
-    --danger: #ef6b6b;
-    --danger-soft: #3a1f22;
-    --ok: #66bb6a;
-    --warn: #f0b35a;
-    --warn-soft: #3a2f1b;
-    --shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
-    --overlay: rgba(0, 0, 0, 0.7);
-  }
-}
-
 * {
   box-sizing: border-box;
 }
@@ -69,7 +48,8 @@ a:hover {
 }
 
 h1 {
-  font-size: 1.4rem;
+  font-size: clamp(1.55rem, 2.6vw, 2.1rem);
+  letter-spacing: -0.04em;
   margin: 0 0 1rem;
 }
 h2 {
@@ -83,7 +63,10 @@ button,
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  padding: 0.45rem 0.85rem;
+  padding: 0.63rem 1rem;
+  font-weight: 550;
+  font-size: 0.92rem;
+  border-radius: 9px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
   background: var(--surface);
@@ -104,20 +87,20 @@ button:disabled {
 }
 button.primary,
 .btn.primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--primary);
+  border-color: var(--primary);
   color: var(--accent-text);
 }
 button.primary:hover:not(:disabled),
 .btn.primary:hover {
   filter: brightness(1.08);
-  background: var(--accent);
+  background: var(--primary);
 }
 button.danger {
   color: var(--danger);
 }
 button.danger.solid {
-  background: var(--danger);
+  background: #b52a45;
   border-color: var(--danger);
   color: #fff;
 }
@@ -127,7 +110,7 @@ button.ghost {
 }
 button.small,
 .btn.small {
-  padding: 0.25rem 0.55rem;
+  padding: 0.48rem 0.75rem;
   font-size: 0.875rem;
 }
 button.icon {
@@ -201,7 +184,7 @@ label.inline {
 .page {
   max-width: 1100px;
   margin: 0 auto;
-  padding: 1.25rem 1rem 3rem;
+  padding: clamp(1rem, 3vw, 2.5rem) clamp(1rem, 3vw, 2.5rem) 3rem;
 }
 
 .muted {
@@ -257,7 +240,7 @@ table.data {
 table.data th,
 table.data td {
   text-align: left;
-  padding: 0.5rem 0.7rem;
+  padding: 0.78rem 0.9rem;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
 }
@@ -301,7 +284,7 @@ table.data tr:last-child td {
 }
 .progress > div {
   height: 100%;
-  background: var(--accent);
+  background: var(--primary);
   transition: width 0.2s;
 }
 
@@ -347,7 +330,7 @@ dialog.viewer {
   margin: 0;
   padding: 0;
   border: none;
-  background: rgb(8, 10, 14);
+  background: #0d0e18;
   color: #eee;
 }
 dialog.viewer[open] {
@@ -368,4 +351,36 @@ dialog.viewer > header .icon {
   .hide-mobile {
     display: none !important;
   }
+}
+
+h2,
+h3 {
+  letter-spacing: -0.025em;
+}
+table.data tbody tr:hover {
+  background: var(--surface-2);
+}
+dialog:not(.viewer)::backdrop {
+  backdrop-filter: blur(5px);
+}
+.brand svg {
+  color: white;
+  background: linear-gradient(135deg, #a999ff, #604dea);
+  padding: 5px;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  transform: rotate(-6deg);
+}
+.group-heading {
+  display: flex;
+  gap: 0.65rem;
+  align-items: center;
+  font-size: 1rem;
+  margin: 1.45rem 0 0.8rem;
+}
+.group-heading span {
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-weight: 500;
 }

@@ -9,6 +9,7 @@
   import { shareHref } from '#lib/nav.js';
   import type { Entry, ShareInfo } from '#lib/types.js';
   import EntryIcon from '#lib/components/EntryIcon.svelte';
+  import EntrySections from '#lib/components/EntrySections.svelte';
   import EntryThumb from '#lib/components/EntryThumb.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import DropUpload from './DropUpload.svelte';
@@ -241,24 +242,29 @@
         : ''}
     </p>
     {#if listErr}<div class="error" role="alert">{listErr}</div>{/if}
-    <div class="grid">
-      {#each entries as e (e.path)}
-        <div class="tile">
-          <button
-            class="ghost tbtn"
-            onclick={() => (e.is_dir ? openDir(e.path) : (preview = e))}
-            title={e.name}
-          >
-            <EntryThumb entry={e} src={base + '/thumb' + qs({ path: e.path })} size={44} />
-            <div class="tname">{e.name}</div>
-            <div class="tsize muted small">{e.is_dir ? '' : formatSize(e.size)}</div>
-          </button>
-        </div>
-      {:else}
-        {#if listLoading}<p class="muted">Loading…</p>
-        {:else if !listErr}<p class="muted">This folder is empty.</p>{/if}
-      {/each}
-    </div>
+    {#if entries.length}<EntrySections {entries}>
+        {#snippet children(e)}
+          <div class="tile">
+            <button
+              class="ghost tbtn"
+              class:folder={e.is_dir}
+              onclick={() => (e.is_dir ? openDir(e.path) : (preview = e))}
+              title={e.name}
+            >
+              <EntryThumb
+                entry={e}
+                src={base + '/thumb' + qs({ path: e.path })}
+                size={e.is_dir ? 30 : 48}
+              />
+              <div class="tname">{e.name}</div>
+              <div class="tsize muted small">{e.is_dir ? '' : formatSize(e.size)}</div>
+            </button>
+          </div>
+        {/snippet}
+      </EntrySections>{:else}
+      {#if listLoading}<p class="muted">Loading…</p>
+      {:else if !listErr}<p class="muted">This folder is empty.</p>{/if}
+    {/if}
   {/if}
 </div>
 
@@ -385,11 +391,19 @@
     align-items: center;
     gap: 0.1rem;
   }
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-    gap: 0.75rem;
-    margin-top: 0.75rem;
+  .tbtn.folder {
+    display: flex;
+    align-items: center;
+    padding: 1rem;
+    gap: 0.4rem;
+    min-height: 74px;
+  }
+  .folder .tname {
+    padding: 0;
+    min-width: 0;
+  }
+  .folder .tsize {
+    display: none;
   }
   .tile {
     background: var(--surface);
@@ -448,10 +462,5 @@
     height: 100%;
     border: none;
     background: #fff;
-  }
-  @media (max-width: 640px) {
-    .grid {
-      grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
-    }
   }
 </style>

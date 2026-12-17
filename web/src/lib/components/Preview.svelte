@@ -122,6 +122,7 @@
   function onkeydown(e: KeyboardEvent) {
     const t = e.target as HTMLElement | null;
     if (t && ['INPUT', 'SELECT', 'TEXTAREA', 'VIDEO', 'AUDIO'].includes(t.tagName)) return;
+    if (e.defaultPrevented) return;
     if (e.key === 'ArrowLeft') step(-1);
     else if (e.key === 'ArrowRight') step(1);
   }
@@ -146,7 +147,7 @@
         {info.ext_mime}. It is shown as what it really is.
       </p>
     {/if}
-    <div class="stage">
+    <div class="stage" class:wide={kind === 'image'}>
       {#if fileCount > 1}
         <button class="nav left" onclick={() => step(-1)} aria-label="Previous">
           <Icon name="prev" size={32} />
@@ -242,7 +243,14 @@
     min-height: 0;
     padding: 0.75rem 3.5rem;
   }
+  .stage.wide {
+    padding: 0.45rem 0.65rem 1rem;
+  }
+  .stage.wide .nav {
+    background: #0d0e18bd;
+  }
   .content {
+    min-width: 0;
     width: 100%;
     height: 100%;
     display: flex;

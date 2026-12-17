@@ -2,7 +2,7 @@
   import { thumbable } from '#lib/format.js';
   import EntryIcon from './EntryIcon.svelte';
 
-  // Square thumbnail for a grid tile, falling back to the type icon.
+  // Thumbnail for a grid tile, falling back to the type icon.
   let {
     entry,
     src,
@@ -13,7 +13,7 @@
   let failedSrc = $state('');
 </script>
 
-<div class="thumb">
+<div class="thumb" class:folder={entry.is_dir}>
   {#if thumbable(entry) && failedSrc !== src}
     <img loading="lazy" alt="" {src} onerror={() => (failedSrc = src)} />
   {:else}
@@ -23,12 +23,17 @@
 
 <style>
   .thumb {
-    aspect-ratio: 1;
+    aspect-ratio: 1.5;
     display: flex;
     align-items: center;
     justify-content: center;
     background: var(--surface-2);
     overflow: hidden;
+  }
+  .folder {
+    aspect-ratio: auto;
+    background: none;
+    color: var(--accent);
   }
   img {
     width: 100%;

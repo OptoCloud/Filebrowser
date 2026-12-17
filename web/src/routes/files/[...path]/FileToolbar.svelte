@@ -20,7 +20,7 @@
 
 <div class="toolbar">
   <nav class="crumbs" aria-label="Breadcrumbs">
-    <a href={filesHref('')}>Home</a>
+    <a href={filesHref('')}><Icon name="folder" size={17} /> My files</a>
     {#each crumbs as c (c.path)}
       <span class="muted">/</span>
       <a href={filesHref(c.path)}>{c.name}</a>
@@ -30,7 +30,7 @@
   <form class="search" onsubmit={runSearch}>
     <input
       type="search"
-      placeholder="Search namesâ€¦"
+      placeholder="Search names…"
       bind:value={query}
       bind:this={searchInput}
       aria-label="Search"
@@ -48,7 +48,8 @@
     gap: 1rem;
     align-items: center;
     flex-wrap: wrap;
-    margin-bottom: 0.75rem;
+    padding-bottom: 1rem;
+    border-bottom: 1px solid var(--border);
   }
   .crumbs {
     display: flex;
@@ -56,10 +57,14 @@
     align-items: center;
     gap: 0.3rem;
     flex: 1;
-    font-size: 1.05rem;
+    font-size: 0.9rem;
+    overflow-wrap: anywhere;
     min-width: 0;
   }
   .crumbs a {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
     color: var(--text);
     font-weight: 500;
   }
@@ -67,9 +72,16 @@
     display: flex;
     align-items: center;
     gap: 0.2rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 0 0.3rem;
   }
   .search input {
-    width: 220px;
+    width: 270px;
+    border: none;
+    background: transparent;
+    font-size: 0.9rem;
   }
   @media (max-width: 640px) {
     .search,
