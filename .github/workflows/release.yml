@@ -2,7 +2,7 @@ name: release
 
 # Push a tag like v1.2.3 on master to publish a release: every check in ci.yml, then the
 # binaries, attested and published, then the image. The LXC updater (deploy/lxc/filebrowser-update)
-# installs the newest release. An optional endpoint receives the signed push identity.
+# installs the newest release. The deployment repository can subscribe to published releases.
 on:
   push:
     tags: ["v*.*.*"]
@@ -99,38 +99,21 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    permissions:
-      id-token: write
+    permissions: {}
     steps:
-      - name: Announce the push
+      - name: Notify the deployment repository
         env:
-          ENDPOINT: ${{ secrets.DEPLOY_WS_URL }}
-        shell: bash
+          GH_TOKEN: ${{ secrets.HOSTS_DISPATCH_TOKEN }}
+          DESTINATION: ${{ secrets.DEPLOY_REPOSITORY }}
         run: |
-          if [[ -z "$ENDPOINT" ]]; then echo "No notification endpoint configured"; exit 0; fi
-          node --input-type=module <<'JS'
-          const endpoint = new URL(process.env.ENDPOINT);
-          if (endpoint.protocol !== 'wss:') throw Error('Expected wss');
-          const request = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
-          request.searchParams.set('audience', 'https://' + endpoint.host + endpoint.pathname);
-          const response = await fetch(request, {
-            headers: { Authorization: 'Bearer ' + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN }
-          });
-          if (!response.ok) throw Error('Could not get push identity');
-          const { value } = await response.json();
-          // The signed token already contains the repository, ref, SHA and run ID.
-          const ws = new WebSocket(endpoint);
-          const timer = setTimeout(() => process.exit(1), 25000);
-          ws.onopen = () => ws.send(value);
-          ws.onerror = () => process.exit(1);
-          ws.onclose = () => process.exit(1);
-          ws.onmessage = ({data}) => {
-            if (data !== 'accepted') process.exit(1);
-            clearTimeout(timer);
-            ws.onclose = null;
-            ws.close();
-          };
-          JS
+          if [[ -z "$DESTINATION" ]]; then echo "Deployment disabled"; exit 0; fi
+          : "${GH_TOKEN:?Missing HOSTS_DISPATCH_TOKEN}"
+          name=${GITHUB_REPOSITORY##*/}
+          gh api --method POST "repos/$DESTINATION/dispatches" \
+            -f "event_type=${name,,}-published" \
+            -f "client_payload[repository]=$GITHUB_REPOSITORY" \
+            -f "client_payload[ref]=$GITHUB_REF" \
+            -f "client_payload[sha]=$GITHUB_SHA"
 
   image:
     # Docker image (Debian 13 slim) for linux/amd64 and linux/arm64, only once the release is out.
