@@ -18,6 +18,21 @@
     readOnly: boolean;
   } = $props();
 
+  let trailWidth = $state(0);
+  const path = $derived([{ name: 'My files', path: '' }, ...crumbs]);
+  // Reserve room for the current folder first, then add its nearest parents.
+  let widths = $state<number[]>([]);
+  const visible = $derived.by(() => {
+    let remaining = trailWidth;
+    for (let i = path.length - 1; i >= 0; i--) {
+      remaining -= (widths[i] ?? Infinity) + (i ? 14 : 0);
+      if (remaining < (i ? 32 : 0)) {
+        return Math.max(1, path.length - i - 1);
+      }
+    }
+    return path.length;
+  });
+  const collapsed = $derived(path.length > visible);
   let expanded = $state(false);
   let searchInput = $state<HTMLInputElement>();
   let draft = $state('');
@@ -80,11 +95,48 @@
       <Icon name="refresh" size={17} />
     </button>
     <nav class="crumbs" aria-label="Breadcrumbs">
-      <a href={filesHref('')}><Icon name="folder" size={17} /> My files</a>
-      {#each crumbs as c (c.path)}
-        <Icon name="next" size={14} />
-        <a href={filesHref(c.path)} title={c.name}>{c.name}</a>
-      {/each}
+      <div class="trail" bind:clientWidth={trailWidth}>
+        <div class="measure" aria-hidden="true">
+          {#each path as c, i (c.path)}
+            <span bind:offsetWidth={widths[i]}>
+              {#if !c.path}<Icon name="folder" size={17} />{/if}
+              {c.name}
+            </span>
+          {/each}
+        </div>
+        {#if collapsed}
+          <button
+            class="icon"
+            popovertarget="folder-path"
+            aria-label="Show folder path"
+            title="Show folder path"
+          >
+            <Icon name="more" size={18} />
+          </button>
+          <div id="folder-path" popover="auto">
+            {#each path as c (c.path)}
+              <a
+                href={filesHref(c.path)}
+                aria-current={c === path.at(-1) ? 'page' : undefined}
+                onclick={(event) => event.currentTarget.parentElement?.hidePopover()}
+              >
+                <Icon name="folder" size={16} /><span>{c.name}</span>
+              </a>
+            {/each}
+          </div>
+        {/if}
+        {#each path.slice(-visible) as c, i (c.path)}
+          {#if collapsed || i > 0}<Icon name="next" size={14} />{/if}
+          <a
+            href={filesHref(c.path)}
+            title={c.name}
+            aria-current={c === path.at(-1) ? 'page' : undefined}
+          >
+            {#if !c.path}<Icon name="folder" size={17} />{/if}
+            <span><bdi>{c.name}</bdi></span>
+          </a>
+        {/each}
+      </div>
       {#if readOnly}<span class="badge">read-only</span>{/if}
     </nav>
   {/if}
@@ -104,6 +156,7 @@
 <style>
   .toolbar,
   .crumbs,
+  .trail,
   .crumbs a,
   .search,
   .up {
@@ -139,19 +192,69 @@
   }
   .crumbs {
     border-left: 1px solid var(--border);
-    flex-wrap: wrap;
+    white-space: nowrap;
     gap: 0.15rem;
     padding: 0.1rem 0.35rem;
     margin: 0 0.45rem;
   }
+  .measure > span,
   .crumbs a {
     color: var(--muted);
     gap: 0.4rem;
     padding: 0.25rem 0.4rem;
-    overflow-wrap: anywhere;
+    text-decoration: none;
     min-width: 0;
   }
-  .crumbs a:last-of-type {
+  .trail {
+    flex: 1;
+    min-width: 0;
+  }
+  .trail > a span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    /* Keep the end of a long name visible. The bdi preserves its reading order. */
+    direction: rtl;
+  }
+  .measure {
+    position: absolute;
+    visibility: hidden;
+    overflow: hidden;
+    width: 0;
+    height: 0;
+  }
+  .measure > span {
+    display: flex;
+    width: max-content;
+  }
+  .measure > span:last-child {
+    font-weight: 600;
+  }
+  .trail button {
+    anchor-name: --trail;
+  }
+
+  #folder-path {
+    inset: auto;
+    position-anchor: --trail;
+    top: 3rem;
+    left: 1rem;
+    top: anchor(bottom, 3rem);
+    left: min(anchor(left, 1rem), calc(100vw - min(300px, 80vw) - 1rem));
+    margin: 0.35rem 0 0;
+    width: min(300px, 80vw);
+    max-height: 55dvh;
+    padding: 0.35rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #folder-path a {
+    padding: 0.55rem;
+  }
+  .crumbs a[aria-current] {
     color: var(--text);
     font-weight: 600;
   }

@@ -170,7 +170,13 @@
   // Space selects, Delete and F2 act, Ctrl+A selects all, / searches.
   function onkeydown(ev: KeyboardEvent) {
     const t = ev.target as HTMLElement | null;
-    if (ev.defaultPrevented || !t || !browser || document.querySelector('dialog[open]')) return;
+    if (
+      ev.defaultPrevented ||
+      !t ||
+      !browser ||
+      document.querySelector('dialog[open], #folder-path:popover-open')
+    )
+      return;
     if (isTyping(t)) return;
     const els = Array.from(browser.querySelectorAll<HTMLElement>('[data-entry]'));
     const at = els.indexOf(document.activeElement as HTMLElement);
