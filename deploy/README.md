@@ -216,6 +216,18 @@ Prerequisites: PostgreSQL 17 (`winget install PostgreSQL.PostgreSQL.17`; then
 run `postgres.sql` with psql), and ffmpeg 6.0+ placed under Program Files, for
 example `C:\Program Files\ffmpeg\bin`.
 
+Starting with v0.8.3, keep `trust.ps1` beside `update.ps1`. For an existing
+installation, verify the deployment archive as described above and copy both
+scripts from `deploy/windows` to `C:\Program Files\filebrowser` before updating.
+The binary updater does not replace these scripts.
+
+The installer and updater reject reparse points, untrusted owners and unexpected
+access grants on the settings directory, update settings, signing keys and backup
+directory. If validation fails, stop and investigate the directory and its
+contents. Do not take ownership of unknown files just to pass the check.
+Restore trusted settings and the independently verified signer from a known
+good source.
+
 From an elevated PowerShell 7 prompt, in the extracted `deploy\windows`:
 
 ```powershell

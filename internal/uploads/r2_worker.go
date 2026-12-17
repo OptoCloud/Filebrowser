@@ -79,29 +79,41 @@ type refusal string
 
 func (e refusal) Error() string { return string(e) }
 
-// pull fetches the object of up into staging, checks it and places it.
-func (r *R2) pull(ctx context.Context, up *store.R2Upload) (string, error) {
-	owner, err := r.store.UserByID(ctx, up.UserID)
-	if err != nil {
-		return "", refusal("the account no longer exists")
+// checkDestination repeats the authorization at pull time, after the request
+// that completed the multipart upload has ended.
+func (r *R2) checkDestination(ctx context.Context, up *store.R2Upload) (*store.Share, error) {
+	if id, ok := ownerShare(up.Owner); ok {
+		sh, err := r.store.ShareByID(ctx, id)
+		if err != nil {
+			return nil, refusal("the link no longer exists")
+		}
+		res, err := r.u.shares.ResolveStored(ctx, sh)
+		if err != nil || sh.OwnerID != up.UserID || sh.Kind != "upload" || !r.canWriteDestination(res.Access, res, up.DestDir) {
+			return nil, refusal("the destination is no longer shared")
+		}
+		return sh, nil
 	}
-	if owner.Disabled {
-		return "", refusal("the account is disabled")
+	owner, err := r.store.UserByID(ctx, up.UserID)
+	if err != nil || owner.Disabled {
+		return nil, refusal("the account is unavailable")
 	}
 	access, err := files.AccessFor(ctx, r.store, owner)
 	if err != nil {
+		return nil, err
+	}
+	if !r.canWriteDestination(access, nil, up.DestDir) {
+		return nil, refusal("the destination is no longer writable")
+	}
+	return nil, nil
+}
+
+// pull fetches the object of up into staging, checks it and places it.
+func (r *R2) pull(ctx context.Context, up *store.R2Upload) (string, error) {
+	share, err := r.checkDestination(ctx, up)
+	if err != nil {
 		return "", err
 	}
-	dir, err := r.u.files.FS.Authorize(access, up.DestDir, files.PermWrite)
-	if err != nil {
-		return "", refusal("the destination is no longer writable")
-	}
-	var share *store.Share
-	if id, ok := ownerShare(up.Owner); ok {
-		if share, err = r.store.ShareByID(ctx, id); err != nil {
-			return "", refusal("the link no longer exists")
-		}
-	}
+	dir := up.DestDir
 	var parts []r2.Part
 	if err := json.Unmarshal(up.Parts, &parts); err != nil {
 		return "", err
@@ -145,6 +157,10 @@ func (r *R2) pull(ctx context.Context, up *store.R2Upload) (string, error) {
 				return "", refusal("this link does not accept this kind of file")
 			}
 		}
+	}
+	// A large transfer can outlive the link or a permission change.
+	if _, err := r.checkDestination(ctx, up); err != nil {
+		return "", err
 	}
 	final, err := r.u.moveIn(staged, dir, up.Name)
 	if err != nil {

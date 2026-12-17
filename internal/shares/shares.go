@@ -208,6 +208,12 @@ func (s *Service) Resolve(ctx context.Context, token string) (*Resolved, error) 
 	} else if err != nil {
 		return nil, err
 	}
+	return s.ResolveStored(ctx, sh)
+}
+
+// ResolveStored revalidates a stored share, including its original file identity.
+// Background jobs have the share ID rather than the browser's token.
+func (s *Service) ResolveStored(ctx context.Context, sh *store.Share) (*Resolved, error) {
 	if sh.RevokedAt != nil || time.Now().After(sh.ExpiresAt) {
 		return nil, ErrInvalid
 	}

@@ -95,6 +95,13 @@ type r2Actor struct {
 	share    *shares.Resolved
 }
 
+// Begin stores the resolved path. Never follow a replacement symlink to
+// another destination, even if the owner can write there too.
+func (r *R2) canWriteDestination(access *files.Access, share *shares.Resolved, dest string) bool {
+	dir, err := r.u.files.FS.Authorize(access, dest, files.PermWrite)
+	return err == nil && dir == dest && (share == nil || files.Within(dir, share.Root))
+}
+
 // release gives back the quota and, for a drop link, the allowance of up.
 func (r *R2) release(ctx context.Context, up *store.R2Upload) {
 	r.u.files.Release(up.ID)

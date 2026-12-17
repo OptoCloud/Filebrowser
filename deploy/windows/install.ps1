@@ -40,11 +40,10 @@ $Account = 'NT SERVICE\filebrowser'
 foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
     if (-not (Test-Path (Join-Path $FFmpegDir $tool))) { throw "$tool not found in $FFmpegDir" }
 }
-New-Item -ItemType Directory -Force $Prog, $Etc, (Join-Path $Etc 'data'), (Join-Path $Etc 'cache'), (Join-Path $Etc 'backups'), $FilesRoot | Out-Null
+. (Join-Path $PSScriptRoot 'trust.ps1')
+Initialize-FilebrowserTrust -Path $Etc -Create
+New-Item -ItemType Directory -Force $Prog, (Join-Path $Etc 'data'), (Join-Path $Etc 'cache'), (Join-Path $Etc 'backups'), $FilesRoot | Out-Null
 
-# Configuration and settings are readable only by administrators, SYSTEM and
-# (for the config) the service.
-icacls $Etc /inheritance:r /grant:r 'Administrators:(OI)(CI)F' 'SYSTEM:(OI)(CI)F' | Out-Null
 $settingsFile = Join-Path $Etc 'update.psd1'
 if (-not (Test-Path $settingsFile)) {
     $pgDump = Get-ChildItem 'C:\Program Files\PostgreSQL\*\bin\pg_dump.exe' -ErrorAction SilentlyContinue |
@@ -64,7 +63,9 @@ $signers = Join-Path $Etc 'release_signers'
 if (-not (Test-Path -LiteralPath $signers)) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../release_signers') -Destination $signers -ErrorAction Stop
 }
-Copy-Item (Join-Path $PSScriptRoot 'update.ps1') $Prog -Force
+foreach ($scriptName in 'trust.ps1', 'update.ps1') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $scriptName) -Destination $Prog -Force
+}
 
 # Binary.
 $update = Join-Path $Prog 'update.ps1'

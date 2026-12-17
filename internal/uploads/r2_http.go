@@ -200,7 +200,7 @@ func (r *R2) own(w http.ResponseWriter, req *http.Request, a *r2Actor, id, state
 		httpx.Error(w, http.StatusNotFound, "not found")
 		return nil
 	}
-	if _, err := r.u.files.FS.Authorize(a.access, up.DestDir, files.PermWrite); err != nil {
+	if !r.canWriteDestination(a.access, a.share, up.DestDir) {
 		httpx.Error(w, http.StatusNotFound, "not found")
 		return nil
 	}

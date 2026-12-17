@@ -17,3 +17,16 @@ func TestStderrBuffer(t *testing.T) {
 		t.Fatal("expected only the first 8 KiB")
 	}
 }
+
+func TestStdoutLimit(t *testing.T) {
+	var b stdoutBuffer
+	chunk := make([]byte, maxStdout)
+	if n, err := b.Write(chunk); n != len(chunk) || err != nil || b.overflow {
+		t.Fatal("rejected an exact fit")
+	}
+	for range 3 {
+		if n, err := b.Write(chunk); n != len(chunk) || err != nil || !b.overflow || b.buf.Len() != maxStdout {
+			t.Fatal("excess output was not drained and discarded")
+		}
+	}
+}

@@ -117,6 +117,9 @@ jobs:
         with:
           name: web-build
           path: web/build
+      - name: Verify Windows installer trust checks
+        shell: pwsh
+        run: ./.github/ci/windows-trust.ps1
       - name: Start PostgreSQL and install ffmpeg
         shell: pwsh
         run: |

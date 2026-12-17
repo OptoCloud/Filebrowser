@@ -168,6 +168,9 @@ func TestTokenScopeQuotaAndUploads(t *testing.T) {
 	loc, _ := url.Parse(rec.Header().Get("Location"))
 	api.headers["Tus-Resumable"] = "1.0.0"
 	expect(t, api.do("HEAD", loc.Path, nil), 404)
+	api.headers["Content-Type"] = "application/offset+octet-stream"
+	api.headers["Upload-Offset"] = "0"
+	expect(t, api.do("PATCH", loc.Path, []byte("abc")), 404)
 	expect(t, api.do("DELETE", loc.Path, nil), 404)
 	expect(t, sess.do("HEAD", loc.Path, nil), 200)
 }

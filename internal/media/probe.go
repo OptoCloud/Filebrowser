@@ -131,7 +131,8 @@ func (s *Service) ffprobe(ctx context.Context, path string, full bool) (*Probe, 
 	}
 	defer in.File.Close()
 	cmd := s.runner.Command(ctx, "ffprobe", in, "", func(input string) []string {
-		args := []string{"-v", "error", "-print_format", "json", "-show_format", "-show_streams"}
+		args := []string{"-v", "error", "-print_format", "json", "-show_entries",
+			"format=format_name,duration,bit_rate:stream=index,codec_type,codec_name,profile,width,height,channels:stream_tags=language,title:stream_disposition=default,attached_pic"}
 		if full {
 			return append(args, probeInputArgs(input)...)
 		}

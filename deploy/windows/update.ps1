@@ -36,6 +36,9 @@ $Config = Join-Path $Etc 'filebrowser.toml'
 $Service = 'filebrowser'
 $Asset = 'filebrowser-windows-amd64.exe'
 
+. (Join-Path $PSScriptRoot 'trust.ps1')
+Initialize-FilebrowserTrust -Path $Etc
+
 $settings = @{ Repo = 'optocloud/filebrowser'; GitHubToken = ''; PgDump = ''; DatabaseUrl = '' }
 $settingsFile = Join-Path $Etc 'update.psd1'
 if (Test-Path $settingsFile) { (Import-PowerShellDataFile $settingsFile).GetEnumerator() | ForEach-Object { $settings[$_.Key] = $_.Value } }

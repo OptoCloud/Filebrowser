@@ -173,14 +173,34 @@ func bwrapArgs(bin, writeDir string, seccomp int) []string {
 
 // run executes cmd, returning stdout and a trimmed stderr in errors.
 func run(cmd *exec.Cmd) ([]byte, error) {
-	var stdout bytes.Buffer
+	var stdout stdoutBuffer
 	var stderr stderrBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return stdout.Bytes(), fmt.Errorf("%s: %w: %s", cmd.Args[0], err, bytes.TrimSpace(stderr.buf.Bytes()))
+		return nil, fmt.Errorf("%s: %w: %s", cmd.Args[0], err, bytes.TrimSpace(stderr.buf.Bytes()))
 	}
-	return stdout.Bytes(), nil
+	if stdout.overflow {
+		return nil, errors.New("media tool output exceeds 2 MiB")
+	}
+	return stdout.buf.Bytes(), nil
+}
+
+// Drain excess output without retaining it. Never parse a truncated JSON result.
+const maxStdout = 2 << 20
+
+type stdoutBuffer struct {
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (b *stdoutBuffer) Write(p []byte) (int, error) {
+	room := maxStdout - b.buf.Len()
+	if len(p) > room {
+		b.overflow = true
+	}
+	b.buf.Write(p[:min(len(p), room)])
+	return len(p), nil
 }
 
 type stderrBuffer struct {
