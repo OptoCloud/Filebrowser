@@ -146,7 +146,7 @@ func (r *R2) claimRoom(ctx context.Context, size int64) error {
 		slog.Error("r2 pending", "err", err)
 		return reject(http.StatusInternalServerError, "internal error")
 	}
-	if pending+r.opening+size > r.cfg.MaxPendingBytes {
+	if size > r.cfg.MaxPendingBytes-pending-r.opening {
 		return reject(http.StatusServiceUnavailable, "too many large uploads are in progress, try again later")
 	}
 	r.opening += size

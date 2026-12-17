@@ -169,6 +169,64 @@ func r2Send(t *testing.T, c *client, prefix string, begin map[string]any, data [
 	}
 }
 
+func TestR2PendingLimitAndTokenScope(t *testing.T) {
+	if os.Getenv("FB_TEST_S3_ENDPOINT") != "" {
+		t.Skip("uses the local bucket")
+	}
+	h, _ := r2Harness(t)
+	u := h.user("rosa", "user", store.Grant{Path: "rosa", Permission: "write"})
+	if err := os.MkdirAll(filepath.Join(h.root, "rosa", "inbox"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	c := h.session(u, time.Minute)
+	mk := map[string]any{"name": "inbox", "paths": []string{"rosa/inbox"}, "caps": []string{"upload"}}
+	token := decode[map[string]any](t, c.do("POST", "/api/me/tokens", mk))["token"].(string)
+	api := h.app()
+	api.origin = ""
+	api.headers["Authorization"] = "Bearer " + token
+
+	// Each request fits the 64 MiB buffer alone, but only one can hold it.
+	start := make(chan struct{})
+	results := make(chan *httptest.ResponseRecorder, 4)
+	for i := range cap(results) {
+		client := h.session(u, time.Minute)
+		go func() {
+			<-start
+			results <- client.do("POST", "/api/r2/begin", map[string]any{"dir": "rosa", "name": fmt.Sprintf("part%d.bin", i), "size": 40 << 20})
+		}()
+	}
+	close(start)
+	var id string
+	for range cap(results) {
+		rec := <-results
+		if rec.Code == http.StatusServiceUnavailable {
+			continue
+		}
+		expect(t, rec, 200)
+		if id != "" {
+			t.Fatal("concurrent uploads exceeded the bucket limit")
+		}
+		id = decode[map[string]any](t, rec)["id"].(string)
+	}
+	if id == "" {
+		t.Fatal("no upload admitted")
+	}
+	// The same account's inbox-only token cannot act on a parent upload.
+	expect(t, api.do("GET", "/api/r2/status?id="+id, nil), 404)
+	for _, op := range []string{"sign", "complete", "abort"} {
+		body := map[string]any{"id": id}
+		if op == "sign" {
+			body["parts"] = []int{1}
+		}
+		expect(t, api.do("POST", "/api/r2/"+op, body), 404)
+	}
+	expect(t, c.do("POST", "/api/r2/abort", map[string]string{"id": id}), 200)
+	rec := api.do("POST", "/api/r2/begin", map[string]any{"dir": "rosa/inbox", "name": "ok.bin", "size": 64 << 20})
+	expect(t, rec, 200)
+	id = decode[map[string]any](t, rec)["id"].(string)
+	expect(t, api.do("POST", "/api/r2/abort", map[string]string{"id": id}), 200)
+}
+
 func TestR2Uploads(t *testing.T) {
 	h, fake := r2Harness(t)
 	u := h.user("rosa", "user", store.Grant{Path: "rosa", Permission: "write"}, store.Grant{Path: "ro", Permission: "read"})

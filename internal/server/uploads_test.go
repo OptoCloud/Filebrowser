@@ -18,6 +18,30 @@ import (
 	"filebrowser/internal/uploads"
 )
 
+func TestQuotaRequiresCompleteUsage(t *testing.T) {
+	h := newHarness(t)
+	u := h.user("pia", "user", store.Grant{Path: "pia", Permission: "write"})
+	u.QuotaBytes = 100
+	write(t, h.root, "pia/old.bin", strings.Repeat("x", 90))
+	svc := h.srv.files
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if svc.Reserve(ctx, "unavailable", u, 11) {
+		t.Fatal("admitted without a complete usage scan")
+	}
+	if svc.Reserve(t.Context(), "too-large", u, 11) {
+		t.Fatal("cached incomplete usage")
+	}
+	if !svc.Reserve(t.Context(), "first", u, 10) {
+		t.Fatal("refused remaining space")
+	}
+	svc.AddUsage(u.ID, 10)
+	svc.Release("first")
+	if svc.Reserve(t.Context(), "second", u, 1) {
+		t.Fatal("reused space after completion")
+	}
+}
+
 // Trashed files count towards the quota until purged.
 func TestTrashCountsTowardsQuota(t *testing.T) {
 	h := newHarness(t)
