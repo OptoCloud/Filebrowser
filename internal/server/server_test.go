@@ -258,7 +258,9 @@ func TestLoginTOTPAndRestrictedSession(t *testing.T) {
 	secret, _ := base32Decode(setup["secret"])
 	expect(t, c.do("POST", "/api/auth/totp/enable", map[string]string{"code": "000000"}), 400)
 	oldCookie := c.cookies["fb_session"].Value
-	expect(t, c.do("POST", "/api/auth/totp/enable", map[string]string{"code": auth.TOTPCode(secret, time.Now())}), 200)
+	enrolledAt := time.Now()
+	enrollmentCode := auth.TOTPCode(secret, enrolledAt)
+	expect(t, c.do("POST", "/api/auth/totp/enable", map[string]string{"code": enrollmentCode}), 200)
 	if c.cookies["fb_session"].Value == oldCookie {
 		t.Error("session not rotated after enabling TOTP")
 	}
@@ -271,8 +273,10 @@ func TestLoginTOTPAndRestrictedSession(t *testing.T) {
 		t.Fatalf("expected totp step, got %v", resp)
 	}
 	tok := resp["token"].(string)
-	expect(t, c2.do("POST", "/api/auth/login/totp", map[string]string{"token": tok, "code": auth.TOTPCode(secret, time.Now())}), 401)
-	expect(t, c2.do("POST", "/api/auth/login/totp", map[string]string{"token": tok, "code": auth.TOTPCode(secret, time.Now().Add(30*time.Second))}), 200)
+	// Login can cross a 30-second boundary. Replay the exact code we enrolled with.
+	expect(t, c2.do("POST", "/api/auth/login/totp", map[string]string{"token": tok, "code": enrollmentCode}), 401)
+	nextCode := auth.TOTPCode(secret, enrolledAt.Add(30*time.Second))
+	expect(t, c2.do("POST", "/api/auth/login/totp", map[string]string{"token": tok, "code": nextCode}), 200)
 	expect(t, c2.do("GET", "/api/files?path=alice", nil), 200)
 
 	// Logout invalidates the session server-side.
