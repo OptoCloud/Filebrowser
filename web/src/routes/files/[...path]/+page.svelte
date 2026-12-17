@@ -1,27 +1,24 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { SvelteSet } from 'svelte/reactivity';
+  import FileToolbar from './FileToolbar.svelte';
+  import FileGrid from './FileGrid.svelte';
+  import FileList from './FileList.svelte';
+  import FileDialogs from './FileDialogs.svelte';
+  import { createSelection } from './selection.js';
+  import { createSearch } from './search.svelte.js';
   import { goto, invalidate } from '$app/navigation';
   import { page } from '$app/state';
   import { download, errorMessage, get, post, postForm, qs } from '#lib/api.js';
-  import { formatDate, formatSize, parentPath, pathCrumbs } from '#lib/format.js';
+  import { pathCrumbs } from '#lib/format.js';
   import { filesHref, previewHref } from '#lib/nav.js';
   import { PREF, loadPref, savePref } from '#lib/prefs.js';
   import { type SortKey, sortEntries } from '#lib/sort.js';
-  import { LatestRequest } from '#lib/latest.js';
   import { isTyping, moveTarget, perRow } from '#lib/listkeys.js';
   import type { Entry } from '#lib/types.js';
   import type { PageProps } from './$types';
   import { appUploader, filesFromDrop, filesFromInput } from '#lib/upload.svelte.js';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-  import EntryIcon from '#lib/components/EntryIcon.svelte';
-  import EntryThumb from '#lib/components/EntryThumb.svelte';
-  import FolderPicker from '#lib/components/FolderPicker.svelte';
   import Icon from '#lib/components/Icon.svelte';
-  import Modal from '#lib/components/Modal.svelte';
   import Preview from '#lib/components/Preview.svelte';
-  import ShareDialog from '#lib/components/ShareDialog.svelte';
-  import VersionsDialog from '#lib/components/VersionsDialog.svelte';
 
   // The listing comes from the load function (+page.ts), so it is there
   // before the folder is shown.
@@ -34,14 +31,14 @@
   let view = $state<'list' | 'grid'>(loadPref(PREF.view, 'list') as 'list' | 'grid');
   let sortKey = $state<SortKey>(loadPref(PREF.sortKey, 'name') as SortKey);
   let sortAsc = $state(loadPref(PREF.sortAsc, '1') === '1');
-  const selected = new SvelteSet<string>();
-  let anchor = -1;
-
-  let query = $state('');
-  let results = $state<Entry[] | null>(null);
-  let truncated = $state(false);
-  let searching = $state(false);
-  let searchingFor = '';
+  const { selected, toggle, toggleAll, clear } = createSelection(() => entries);
+  const search = createSearch(
+    () => path,
+    clear,
+    (msg) => (actionErr = msg)
+  );
+  const { runSearch, clearSearch } = search;
+  const results = $derived(search.results);
 
   // Path of the previewed file (an index would jump when the listing
   // changes). Opening one is a shallow navigation: it adds a history entry
@@ -72,24 +69,16 @@
   let searchInput: HTMLInputElement | undefined = $state();
   let browser: HTMLElement | undefined = $state();
 
-  const searchReq = new LatestRequest();
-
   const reload = () => invalidate('app:files');
 
   $effect(() => {
     void path;
     untrack(() => {
-      selected.clear();
-      anchor = -1;
-      results = null;
-      query = '';
+      clearSearch();
       folderSizes = null;
     });
     // Leaving the folder drops its pending search.
-    return () => {
-      searchReq.abort();
-      searching = false;
-    };
+    return clearSearch;
   });
 
   // Uploads outlive this page (see appUploader); refresh when one lands here.
@@ -124,26 +113,9 @@
     savePref(PREF.sortAsc, sortAsc ? '1' : '0');
   }
 
-  const ariaSort = (k: SortKey) =>
-    sortKey !== k ? undefined : sortAsc ? ('ascending' as const) : ('descending' as const);
-
   function setView(v: 'list' | 'grid') {
     view = v;
     savePref(PREF.view, v);
-  }
-
-  function toggle(e: Entry, i: number, ev: MouseEvent | KeyboardEvent) {
-    if (ev.shiftKey && anchor >= 0) {
-      const [a, b] = anchor < i ? [anchor, i] : [i, anchor];
-      for (let j = a; j <= b; j++) selected.add(entries[j].path);
-    } else if (selected.has(e.path)) selected.delete(e.path);
-    else selected.add(e.path);
-    anchor = i;
-  }
-
-  function toggleAll() {
-    if (selected.size === entries.length) selected.clear();
-    else entries.forEach((e) => selected.add(e.path));
   }
 
   const entryHref = (e: Entry) => (e.is_dir ? filesHref(e.path) : previewHref(path, e.path));
@@ -189,7 +161,7 @@
     else if (!plain) handled = false;
     else if (move !== null) els[move]?.focus();
     else if (ev.key === ' ' && at >= 0) toggle(entries[at], at, ev);
-    else if (ev.key === 'Escape' && selected.size) selected.clear();
+    else if (ev.key === 'Escape' && selected.size) clear();
     else if ((ev.key === 'Delete' || ev.key === 'F2') && canModify) {
       // On the selection, or else on the entry the keyboard is at.
       if (!selected.size && at >= 0) selected.add(entries[at].path);
@@ -247,14 +219,14 @@
   async function moveTo(dest: string) {
     const paths = selection.map((e) => e.path);
     moveOpen = false;
-    selected.clear();
+    clear();
     await act(() => post('/api/files/move', { paths, dest }));
   }
 
   async function remove() {
     const paths = selection.map((e) => e.path);
     confirmDelete = false;
-    selected.clear();
+    clear();
     await act(() => post('/api/files/delete', { paths }));
   }
 
@@ -263,45 +235,6 @@
     if (sel.length === 1 && !sel[0].is_dir)
       download('/api/files/download' + qs({ path: sel[0].path }));
     else postForm('/api/files/zip', { paths: sel.map((e) => e.path) });
-  }
-
-  async function runSearch(e?: Event) {
-    e?.preventDefault();
-    const q = query.trim();
-    if (q.length < 2) {
-      searchReq.abort();
-      searching = false;
-      results = null;
-      return;
-    }
-    // Submitted again for the same query: the running search will answer.
-    if (e && searching && q === searchingFor) return;
-    const signal = searchReq.next();
-    searching = true;
-    searchingFor = q;
-    actionErr = '';
-    try {
-      const r = await get<{ results: Entry[]; truncated: boolean }>(
-        '/api/search' + qs({ q, path }),
-        { signal }
-      );
-      if (signal.aborted) return;
-      results = r.results;
-      truncated = r.truncated;
-      selected.clear();
-    } catch (x) {
-      if (signal.aborted) return;
-      actionErr = errorMessage(x);
-    }
-    searching = false;
-  }
-
-  function clearSearch() {
-    searchReq.abort();
-    searching = false;
-    query = '';
-    results = null;
-    selected.clear();
   }
 
   function onDragEnter(e: DragEvent) {
@@ -345,29 +278,14 @@
   ondragleave={onDragLeave}
   ondrop={onDrop}
 >
-  <div class="toolbar">
-    <nav class="crumbs" aria-label="Breadcrumbs">
-      <a href={filesHref('')}>Home</a>
-      {#each crumbs as c (c.path)}
-        <span class="muted">/</span>
-        <a href={filesHref(c.path)}>{c.name}</a>
-      {/each}
-      {#if listing?.permission === 'read'}<span class="badge">read-only</span>{/if}
-    </nav>
-    <form class="search" onsubmit={runSearch}>
-      <input
-        type="search"
-        placeholder="Search names…"
-        bind:value={query}
-        bind:this={searchInput}
-        aria-label="Search"
-        aria-keyshortcuts="/"
-      />
-      <button class="icon" aria-label="Search" disabled={searching}>
-        <Icon name="search" size={18} />
-      </button>
-    </form>
-  </div>
+  <FileToolbar
+    {crumbs}
+    bind:query={search.query}
+    bind:searchInput
+    {runSearch}
+    searching={search.searching}
+    readOnly={listing?.permission === 'read'}
+  />
 
   <div class="actions row">
     {#if selection.length}
@@ -397,7 +315,7 @@
           <Icon name="trash" size={16} />Delete
         </button>
       {/if}
-      <button class="small ghost" onclick={() => selected.clear()}>Clear</button>
+      <button class="small ghost" onclick={() => clear()}>Clear</button>
     {:else if writable && results === null}
       <button class="small primary" onclick={() => fileInput?.click()}>
         <Icon name="upload" size={16} />Upload
@@ -469,7 +387,7 @@
   {#if results !== null}
     <div class="notice row" role="status">
       <span>
-        {results.length} result{results.length === 1 ? '' : 's'} for "{query}"{truncated
+        {results.length} result{results.length === 1 ? '' : 's'} for "{search.query}"{search.truncated
           ? ' (truncated)'
           : ''}
       </span>
@@ -487,114 +405,30 @@
         upload.{:else}This folder is empty.{/if}
     </div>
   {:else if view === 'list'}
-    <div class="table-wrap">
-      <table class="data files">
-        <thead>
-          <tr>
-            <th class="cb">
-              <input
-                type="checkbox"
-                checked={selected.size > 0 && selected.size === entries.length}
-                onchange={toggleAll}
-                aria-label="Select all"
-              />
-            </th>
-            <th aria-sort={ariaSort('name')}>
-              <button class="ghost small sort" onclick={() => setSort('name')}>
-                Name {sortKey === 'name' ? (sortAsc ? '▲' : '▼') : ''}
-              </button>
-            </th>
-            <th class="num hide-mobile" aria-sort={ariaSort('size')}>
-              <button class="ghost small sort" onclick={() => setSort('size')}>
-                Size {sortKey === 'size' ? (sortAsc ? '▲' : '▼') : ''}
-              </button>
-            </th>
-            <th class="hide-mobile" aria-sort={ariaSort('mtime')}>
-              <button class="ghost small sort" onclick={() => setSort('mtime')}>
-                Modified {sortKey === 'mtime' ? (sortAsc ? '▲' : '▼') : ''}
-              </button>
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each entries as e, i (e.path)}
-            <tr class:sel={selected.has(e.path)}>
-              <td class="cb">
-                <input
-                  type="checkbox"
-                  checked={selected.has(e.path)}
-                  onclick={(ev) => toggle(e, i, ev)}
-                  aria-label={'Select ' + e.name}
-                />
-              </td>
-              <td>
-                <a
-                  class="name"
-                  href={entryHref(e)}
-                  data-entry
-                  data-sveltekit-reset={e.is_dir ? undefined : 'false'}
-                  onclick={(ev) => onEntryClick(e, ev)}
-                >
-                  <EntryIcon entry={e} />
-                  <span class="label">
-                    {e.name}
-                    {#if results !== null}<span class="muted small path">
-                        {parentPath(e.path) || 'Home'}
-                      </span>{/if}
-                  </span>
-                </a>
-              </td>
-              <td class="num muted hide-mobile">
-                {e.is_dir
-                  ? folderSizes && results === null && folderSizes[e.name] !== undefined
-                    ? formatSize(folderSizes[e.name])
-                    : ''
-                  : formatSize(e.size)}
-              </td>
-              <td class="muted hide-mobile">{formatDate(e.mtime)}</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
+    <FileList
+      {entries}
+      {selected}
+      {sortKey}
+      {sortAsc}
+      {setSort}
+      {entryHref}
+      {onEntryClick}
+      {toggle}
+      {results}
+      {folderSizes}
+      {toggleAll}
+    />
   {:else}
-    <div class="sortbar row small">
-      <span class="muted">Sort:</span>
-      <button class="small ghost" class:on={sortKey === 'name'} onclick={() => setSort('name')}>
-        Name
-      </button>
-      <button class="small ghost" class:on={sortKey === 'size'} onclick={() => setSort('size')}>
-        Size
-      </button>
-      <button class="small ghost" class:on={sortKey === 'mtime'} onclick={() => setSort('mtime')}>
-        Date
-      </button>
-      <span>{sortAsc ? '▲' : '▼'}</span>
-    </div>
-    <div class="grid">
-      {#each entries as e, i (e.path)}
-        <div class="tile" class:sel={selected.has(e.path)}>
-          <input
-            class="tcb"
-            type="checkbox"
-            checked={selected.has(e.path)}
-            onclick={(ev) => toggle(e, i, ev)}
-            aria-label={'Select ' + e.name}
-          />
-          <a
-            class="tbtn"
-            href={entryHref(e)}
-            title={e.name}
-            data-entry
-            data-sveltekit-reset={e.is_dir ? undefined : 'false'}
-            onclick={(ev) => onEntryClick(e, ev)}
-          >
-            <EntryThumb entry={e} src={'/api/thumb' + qs({ path: e.path, v: e.mtime })} />
-            <div class="tname">{e.name}</div>
-          </a>
-        </div>
-      {/each}
-    </div>
+    <FileGrid
+      {entries}
+      {selected}
+      {sortKey}
+      {sortAsc}
+      {setSort}
+      {entryHref}
+      {onEntryClick}
+      {toggle}
+    />
   {/if}
 
   {#if dragging > 0}
@@ -615,70 +449,21 @@
   />
 {/if}
 
-{#if mkdirOpen}
-  <Modal title="New folder" onclose={() => (mkdirOpen = false)}>
-    <form id="mkdir-form" onsubmit={mkdir}>
-      <!-- svelte-ignore a11y_autofocus -->
-      <input
-        class="full"
-        bind:value={newName}
-        placeholder="Folder name"
-        required
-        maxlength="255"
-        autofocus
-      />
-    </form>
-    {#snippet footer()}
-      <button onclick={() => (mkdirOpen = false)}>Cancel</button>
-      <button class="primary" type="submit" form="mkdir-form">Create</button>
-    {/snippet}
-  </Modal>
-{/if}
-
-{#if renameEntry}
-  <Modal title="Rename" onclose={() => (renameEntry = null)}>
-    <form id="rename-form" onsubmit={rename}>
-      <!-- svelte-ignore a11y_autofocus -->
-      <input class="full" bind:value={newName} required maxlength="255" autofocus />
-    </form>
-    {#snippet footer()}
-      <button onclick={() => (renameEntry = null)}>Cancel</button>
-      <button class="primary" type="submit" form="rename-form">Rename</button>
-    {/snippet}
-  </Modal>
-{/if}
-
-{#if moveOpen}
-  <FolderPicker
-    title="Move {selection.length} item{selection.length === 1 ? '' : 's'} to…"
-    start={path}
-    exclude={selection.filter((e) => e.is_dir).map((e) => e.path)}
-    onpick={moveTo}
-    onclose={() => (moveOpen = false)}
-  />
-{/if}
-
-{#if versionsOf}
-  <VersionsDialog entry={versionsOf} onclose={() => (versionsOf = null)} />
-{/if}
-
-{#if shareEntry}
-  <ShareDialog entry={shareEntry} onclose={() => (shareEntry = null)} />
-{/if}
-
-{#if confirmDelete}
-  <ConfirmDialog
-    title="Move to trash?"
-    confirmLabel="Move to trash"
-    onconfirm={remove}
-    onclose={() => (confirmDelete = false)}
-  >
-    <p>
-      {selection.length === 1 ? `"${selection[0].name}"` : `${selection.length} items`} will be moved
-      to the trash. You can restore {selection.length === 1 ? 'it' : 'them'} from the Trash page.
-    </p>
-  </ConfirmDialog>
-{/if}
+<FileDialogs
+  bind:mkdirOpen
+  bind:renameEntry
+  bind:newName
+  bind:moveOpen
+  bind:shareEntry
+  bind:versionsOf
+  bind:confirmDelete
+  {path}
+  {selection}
+  {mkdir}
+  {rename}
+  {moveTo}
+  {remove}
+/>
 
 <style>
   .browser {
@@ -687,34 +472,6 @@
     padding: 1rem 1rem 6rem;
     min-height: calc(100dvh - 60px);
     position: relative;
-  }
-  .toolbar {
-    display: flex;
-    gap: 1rem;
-    align-items: center;
-    flex-wrap: wrap;
-    margin-bottom: 0.75rem;
-  }
-  .crumbs {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.3rem;
-    flex: 1;
-    font-size: 1.05rem;
-    min-width: 0;
-  }
-  .crumbs a {
-    color: var(--text);
-    font-weight: 500;
-  }
-  .search {
-    display: flex;
-    align-items: center;
-    gap: 0.2rem;
-  }
-  .search input {
-    width: 220px;
   }
   .actions {
     margin-bottom: 0.75rem;
@@ -726,105 +483,15 @@
     border-radius: var(--radius);
     overflow: hidden;
   }
-  .seg .on,
-  .sortbar .on {
+  .seg .on {
     background: var(--accent-soft);
     color: var(--accent);
-  }
-  .files td,
-  .files th {
-    padding-top: 0.25rem;
-    padding-bottom: 0.25rem;
-  }
-  .cb {
-    width: 2.2rem;
-  }
-  .num {
-    text-align: right;
-    white-space: nowrap;
-  }
-  th.num .sort {
-    margin-left: auto;
-  }
-  .sort {
-    padding: 0.2rem 0.3rem;
-    font-weight: 600;
-    color: var(--muted);
-  }
-  tr.sel td {
-    background: var(--accent-soft);
-  }
-  .name {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.35rem 0.2rem;
-    border-radius: var(--radius);
-    color: var(--text);
-    text-decoration: none;
-  }
-  .name:hover {
-    background: var(--surface-2);
-  }
-  .name .label {
-    display: flex;
-    flex-direction: column;
-    word-break: break-word;
   }
   .empty {
     text-align: center;
     padding: 4rem 1rem;
     border: 2px dashed var(--border);
     border-radius: var(--radius);
-  }
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-    gap: 0.75rem;
-  }
-  .sortbar {
-    margin-bottom: 0.5rem;
-  }
-  .tile {
-    position: relative;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    overflow: hidden;
-  }
-  .tile.sel {
-    outline: 2px solid var(--accent);
-  }
-  .tcb {
-    position: absolute;
-    top: 0.4rem;
-    left: 0.4rem;
-    z-index: 2;
-  }
-  .tbtn {
-    display: block;
-    color: var(--text);
-    text-decoration: none;
-  }
-  .tbtn:focus-visible {
-    outline-offset: -2px;
-  }
-  /* Rows far below the fold are not laid out until scrolled near. */
-  .files tbody tr {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 2.6rem;
-  }
-  .tile {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 190px;
-  }
-  .tname {
-    padding: 0.4rem 0.5rem;
-    font-size: 0.85rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    text-align: left;
   }
   .dropzone {
     position: fixed;
@@ -839,17 +506,5 @@
     color: var(--accent);
     text-align: center;
     font-weight: 600;
-  }
-  .full {
-    width: 100%;
-  }
-  @media (max-width: 640px) {
-    .search,
-    .search input {
-      width: 100%;
-    }
-    .grid {
-      grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
-    }
   }
 </style>
