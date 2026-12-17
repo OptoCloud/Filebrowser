@@ -8,8 +8,7 @@
 #   filebrowser-update --rollback    switch back to the previously installed version
 #   filebrowser-update --auto        what the timer runs: update if AUTO_UPDATE=yes, else --check
 #
-# Every update: verifies SHA256SUMS (and its SSH signature when
-# /etc/filebrowser/release_signers exists), backs up the database, installs
+# Every update: verifies signed SHA256SUMS, backs up the database, installs
 # the new version side by side, restarts the service, waits for the health
 # check and rolls back automatically if it fails.
 #
@@ -56,7 +55,6 @@ fetch_release() {
 	for name in "$BIN_NAME" deploy.tar.gz SHA256SUMS SHA256SUMS.sig; do
 		id=$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' <<<"$rel")
 		if [ -z "$id" ]; then
-			[ "$name" = SHA256SUMS.sig ] && continue
 			die "release $tag has no $name"
 		fi
 		curl -fsSL --proto '=https' -H "Accept: application/octet-stream" \
@@ -67,13 +65,12 @@ fetch_release() {
 
 verify() {
 	local dir=$1
-	if [ -f "$ETC/release_signers" ]; then
-		[ -f "$dir/SHA256SUMS.sig" ] || die "release is unsigned but $ETC/release_signers requires a signature"
-		ssh-keygen -Y verify -f "$ETC/release_signers" -I filebrowser-release -n filebrowser-release \
-			-s "$dir/SHA256SUMS.sig" <"$dir/SHA256SUMS" >/dev/null || die "SHA256SUMS signature is invalid"
-	fi
-	(cd "$dir" && grep -E "[ *]($BIN_NAME|deploy\.tar\.gz)\$" SHA256SUMS | sha256sum -c --quiet -) ||
-		die "checksum mismatch"
+	[ -s "$ETC/release_signers" ] || die "missing trusted release_signers in $ETC"
+	ssh-keygen -Y verify -f "$ETC/release_signers" -I filebrowser-release -n filebrowser-release \
+		-s "$dir/SHA256SUMS.sig" <"$dir/SHA256SUMS" >/dev/null || die "SHA256SUMS signature is invalid"
+	(cd "$dir" && sha256sum "$BIN_NAME" deploy.tar.gz > actual) || die "cannot hash release"
+	grep -Fxf "$dir/actual" "$dir/SHA256SUMS" | sort -u > "$dir/matched"
+	[ "$(wc -l < "$dir/matched")" -eq 2 ] || die "checksum mismatch"
 }
 
 healthy() {

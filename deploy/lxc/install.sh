@@ -6,7 +6,7 @@
 #     bash deploy/lxc/install.sh [--from DIR]
 #
 # --from DIR installs the release files in DIR (filebrowser-linux-<arch>,
-# deploy.tar.gz, SHA256SUMS) instead of downloading the latest release.
+# deploy.tar.gz, SHA256SUMS, SHA256SUMS.sig) instead of downloading the latest release.
 # Optional environment: FB_REPO (default optocloud/filebrowser), GITHUB_TOKEN
 # (read-only token for a private repository), FFMPEG=debian|jellyfin
 # (default debian), FB_UID (default 990; the host sees uid 100000+FB_UID).
@@ -82,6 +82,9 @@ getent group filebrowser >/dev/null || groupadd --system -g "$FB_UID" filebrowse
 id filebrowser >/dev/null 2>&1 ||
 	useradd --system -u "$FB_UID" -g filebrowser -d /var/lib/filebrowser -s /usr/sbin/nologin filebrowser
 install -d -m 0750 -o root -g filebrowser "$ETC"
+if [ ! -e "$ETC/release_signers" ]; then
+	install -m 0644 "$HERE/../release_signers" "$ETC/release_signers"
+fi
 install -d -m 0700 -o filebrowser -g filebrowser /var/lib/filebrowser
 install -d -m 0750 -o filebrowser -g filebrowser /var/cache/filebrowser
 [ -d /srv/share ] || install -d -m 0750 -o filebrowser -g filebrowser /srv/share

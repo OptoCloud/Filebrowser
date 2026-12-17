@@ -4,8 +4,7 @@
   Install or update filebrowser on Windows from GitHub releases.
 
 .DESCRIPTION
-  Verifies SHA256SUMS (and its SSH signature when release_signers exists in
-  the config directory), backs up the database with pg_dump when available,
+  Verifies signed SHA256SUMS, backs up the database with pg_dump when available,
   swaps the binary, restarts the service, waits for the health check and
   rolls back automatically if it fails.
 
@@ -77,12 +76,12 @@ function Switch-Binary($source) {
 function Confirm-Release($dir) {
     $sums = Join-Path $dir 'SHA256SUMS'
     $signers = Join-Path $Etc 'release_signers'
-    if (Test-Path $signers) {
-        $sig = "$sums.sig"
-        if (-not (Test-Path $sig)) { throw "release is unsigned but $signers requires a signature" }
-        Get-Content $sums -Raw | & ssh-keygen.exe -Y verify -f $signers -I filebrowser-release -n filebrowser-release -s $sig | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'SHA256SUMS signature is invalid' }
-    }
+    if (-not (Test-Path -LiteralPath $signers -PathType Leaf)) { throw "Missing trusted $signers" }
+    # Feed the original bytes to OpenSSH. A PowerShell text pipeline adds a newline.
+    $verify = Start-Process -FilePath ssh-keygen.exe -WindowStyle Hidden -Wait -PassThru `
+        -ArgumentList "-Y verify -f `"$signers`" -I filebrowser-release -n filebrowser-release -s `"$sums.sig`"" `
+        -RedirectStandardInput $sums
+    if ($verify.ExitCode -ne 0) { throw 'SHA256SUMS signature is invalid' }
     $pattern = "^([0-9a-f]{64}) [ *]$([regex]::Escape($Asset))$"
     $line = Get-Content $sums | Where-Object { $_ -match $pattern } | Select-Object -First 1
     if (-not $line -or $line -notmatch $pattern) { throw "SHA256SUMS has no entry for $Asset" }
@@ -166,7 +165,7 @@ try {
     Write-Log "downloading $($rel.tag_name)"
     foreach ($name in $Asset, 'SHA256SUMS', 'SHA256SUMS.sig') {
         $a = $rel.assets | Where-Object name -EQ $name
-        if (-not $a) { if ($name -eq 'SHA256SUMS.sig') { continue }; throw "release has no $name" }
+        if (-not $a) { throw "release has no $name" }
         Invoke-Api "releases/assets/$($a.id)" 'application/octet-stream' (Join-Path $dl $name)
     }
     Install-FromDir $dl

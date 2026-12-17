@@ -167,9 +167,6 @@ func serve(ctx context.Context, cfg config.Config, st *store.Store) error {
 	if err != nil {
 		return err
 	}
-	if cfg.Media.Sandbox == "none" && !cfg.Dev {
-		slog.Warn("media.sandbox is \"none\": ffmpeg runs unsandboxed; use \"bwrap\" in production")
-	}
 	if err := msvc.SelfTest(ctx); err != nil {
 		if !cfg.Dev {
 			return err

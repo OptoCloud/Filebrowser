@@ -5,7 +5,7 @@
   Install filebrowser as a Windows service.
 
 .DESCRIPTION
-  Prerequisites: PostgreSQL 17 (winget install PostgreSQL.PostgreSQL.17) with
+  Prerequisites: OpenSSH Client, PostgreSQL 17 (winget install PostgreSQL.PostgreSQL.17) with
   a "filebrowser" role and database (deploy\postgres.sql), and ffmpeg 6.0 or
   newer. Put ffmpeg under Program Files (for example C:\Program Files\ffmpeg\bin),
   which the ffmpeg sandbox (an AppContainer) can read by default.
@@ -59,6 +59,10 @@ if (-not (Test-Path $settingsFile)) {
     DatabaseUrl = '$DatabaseUrl'
 }
 "@ | Set-Content -Encoding utf8 $settingsFile
+}
+$signers = Join-Path $Etc 'release_signers'
+if (-not (Test-Path -LiteralPath $signers)) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../release_signers') -Destination $signers -ErrorAction Stop
 }
 Copy-Item (Join-Path $PSScriptRoot 'update.ps1') $Prog -Force
 

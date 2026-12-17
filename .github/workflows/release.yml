@@ -51,6 +51,16 @@ jobs:
           ../.github/ci/install-pnpm.sh package.json
           pnpm install --frozen-lockfile
           pnpm run build
+      - name: Bundle the release verification key
+        env:
+          RELEASE_SSH_KEY: ${{ secrets.RELEASE_SSH_KEY }}
+        run: |
+          : "${RELEASE_SSH_KEY:?Configure RELEASE_SSH_KEY before publishing}"
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
+          printf '%s\n' "$RELEASE_SSH_KEY" > "$RUNNER_TEMP/key"
+          public=$(ssh-keygen -y -P '' -f "$RUNNER_TEMP/key")
+          printf 'filebrowser-release namespaces="filebrowser-release" %s\n' "$public" > deploy/release_signers
       - name: Build binaries
         env:
           VERSION: ${{ github.ref_name }}
@@ -72,16 +82,14 @@ jobs:
             dist/filebrowser-*
             dist/deploy.tar.gz
       - name: Sign checksums
-        # Optional: an SSH signing key (private key in the RELEASE_SSH_KEY secret).
-        # Hosts that have /etc/filebrowser/release_signers refuse unsigned releases.
         env:
           RELEASE_SSH_KEY: ${{ secrets.RELEASE_SSH_KEY }}
-        if: env.RELEASE_SSH_KEY != ''
         run: |
           umask 077
           printf '%s\n' "$RELEASE_SSH_KEY" > "$RUNNER_TEMP/key"
+          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
           ssh-keygen -Y sign -f "$RUNNER_TEMP/key" -n filebrowser-release dist/SHA256SUMS
-          rm -f "$RUNNER_TEMP/key"
+          ssh-keygen -Y verify -f deploy/release_signers -I filebrowser-release -n filebrowser-release -s dist/SHA256SUMS.sig < dist/SHA256SUMS
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

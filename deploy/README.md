@@ -23,16 +23,27 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which publishes:
 
 - `filebrowser-linux-amd64`, `filebrowser-linux-arm64`, `filebrowser-windows-amd64.exe`
 - `deploy.tar.gz` (this directory) and `SHA256SUMS`
-- `SHA256SUMS.sig` when the `RELEASE_SSH_KEY` secret holds an SSH signing key
+- `SHA256SUMS.sig` (required, signed with the `RELEASE_SSH_KEY` repository secret)
 - `ghcr.io/optocloud/filebrowser:vX.Y.Z` and `:latest` (amd64 and arm64)
 
-The updaters verify `SHA256SUMS`. To also require the signature, put the public
-key in `release_signers` next to the config
+Both updaters require signed checksums and an installed trust file. Configure
+an unencrypted SSH signing key in the release secret before tagging. Verify
+the initial archive independently before running either installer, for example
+with `gh attestation verify deploy.tar.gz --repo OptoCloud/Filebrowser`.
+The installers copy the bundled public key only on first install. Windows
+requires OpenSSH Client. **Before upgrading an existing installation**, install
+the independently verified `deploy/release_signers` next to the config
 (`/etc/filebrowser/release_signers` or `C:\ProgramData\filebrowser\release_signers`):
 
 ```
 filebrowser-release namespaces="filebrowser-release" ssh-ed25519 AAAA...
 ```
+
+For key rotation, add the new public key as a second line on all hosts before
+switching the release secret. Remove the old line after rollout. Keep this file
+writable only by administrators. Offline installs also need `SHA256SUMS.sig`.
+Remove the obsolete `media.allow_unsandboxed` setting before upgrading.
+Production requires the platform sandbox. Only dev mode permits `sandbox = "none"`.
 
 While the repository is private, the updaters need a read-only GitHub token
 (fine-grained, *Contents: read* on this repository). Docker hosts need
