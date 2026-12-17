@@ -60,6 +60,8 @@ jobs:
           name: web-build
           path: web/build
       - run: go vet ./...
+      - name: Fuzz path normalization and token permissions
+        run: make fuzz
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - name: Test on Debian 13 (deployment target)

@@ -122,6 +122,20 @@ go test ./...
 
 Without `FB_TEST_DATABASE_URL` the database-backed tests are skipped.
 
+### Fuzz testing
+
+`go test ./internal/files` runs the seed cases without PostgreSQL. Run
+`make fuzz` to generate inputs for path normalization and API token permissions
+for 10 seconds each, as in CI. Use `make fuzz FUZZTIME=5m` for longer runs.
+To run one target directly without Make:
+
+```sh
+go test ./internal/files -run '^$' -fuzz '^FuzzAccessNarrow$' -fuzztime 30s -parallel 2
+```
+
+If Go saves a failing input under `internal/files/testdata/fuzz/`, keep it
+with the fix so ordinary test runs replay it.
+
 ## Layout
 
 ```

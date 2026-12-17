@@ -1,6 +1,7 @@
-.PHONY: all web build test vet lint dev-db clean
+.PHONY: all web build test fuzz vet lint dev-db clean
 
 GO ?= go
+FUZZTIME ?= 10s
 FB_TEST_DATABASE_URL ?= postgres://filebrowser:devpass@127.0.0.1:55432/filebrowser?sslmode=disable
 
 all: build
@@ -13,6 +14,10 @@ build: web
 
 test:
 	FB_TEST_DATABASE_URL="$(FB_TEST_DATABASE_URL)" $(GO) test -race ./...
+
+fuzz:
+	$(GO) test ./internal/files -run '^$$' -fuzz '^FuzzCleanRoundTrip$$' -fuzztime $(FUZZTIME) -parallel 2
+	$(GO) test ./internal/files -run '^$$' -fuzz '^FuzzAccessNarrow$$' -fuzztime $(FUZZTIME) -parallel 2
 
 vet:
 	$(GO) vet ./...
