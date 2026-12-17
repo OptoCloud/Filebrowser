@@ -1,0 +1,87 @@
+package uploads
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+
+	"filebrowser/internal/audit"
+	"filebrowser/internal/auth"
+	"filebrowser/internal/files"
+	"filebrowser/internal/httpx"
+)
+
+// ErrTooLarge and ErrQuota are why Put refused a file.
+var (
+	ErrTooLarge = errors.New("file too large")
+	ErrQuota    = errors.New("quota exceeded")
+)
+
+// Put stores body as dir/name for id in one request, for the clients that
+// cannot speak tus (curl, ShareX, a camera). Like a tus upload it is staged
+// on the destination's filesystem, counted against the quota and never
+// overwrites; unlike one it cannot be resumed, and a request body is as
+// large as the proxy in front allows (100 MB behind Cloudflare). size is the
+// body's length if it is known, else -1.
+func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string, body io.Reader, size int64) (string, int64, error) {
+	if err := files.ValidName(name); err != nil {
+		return "", 0, err
+	}
+	// (A folder that does not exist yet resolves as far as it does, and is made.)
+	dir, err := u.files.FS.Authorize(id.Access, dir, files.PermWrite)
+	if err != nil {
+		return "", 0, err
+	}
+	if size > u.maxSize {
+		return "", 0, ErrTooLarge
+	}
+	stage, _ := u.files.FS.ReservedDir(dir, "uploads")
+	staged := stage + "/put-" + auth.NewToken(16)
+	// The quota is taken before anything is written, so the staged file is
+	// bounded by it: what the size is not known of may have what is left.
+	least, most := size, size
+	if size < 0 {
+		least, most = 0, u.maxSize
+	}
+	room, ok := u.files.ReserveUpTo(ctx, staged, id.User, least, most)
+	if !ok {
+		return "", 0, ErrQuota
+	}
+	defer u.files.Release(staged)
+	root := u.files.FS.Root()
+	f, err := root.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+	if err != nil {
+		return "", 0, err
+	}
+	placed := false
+	defer func() {
+		if !placed {
+			_ = root.Remove(staged)
+		}
+	}()
+	n, err := io.Copy(f, io.LimitReader(body, room+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	if n > room {
+		if room >= u.maxSize {
+			return "", 0, ErrTooLarge
+		}
+		return "", 0, ErrQuota
+	}
+	if size >= 0 && n != size {
+		return "", 0, io.ErrUnexpectedEOF
+	}
+	final, err := u.moveIn(staged, dir, name)
+	if err != nil {
+		return "", 0, err
+	}
+	placed = true
+	u.files.AddUsage(id.User.ID, n)
+	u.audit.Log(ctx, audit.FileUpload, final, map[string]any{"size": n})
+	return final, n, nil
+}
