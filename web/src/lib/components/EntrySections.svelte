@@ -25,14 +25,21 @@
 {/each}
 
 <style>
+  .group-heading {
+    margin: 0.95rem 0 0.65rem;
+    font-size: 0.89rem;
+  }
+  .group-heading:first-child {
+    margin-top: 0;
+  }
   .tiles {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 246px), 1fr));
-    gap: 1.1rem;
+    gap: 0.78rem;
   }
   .folders {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 196px), 1fr));
-    gap: 0.8rem;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 184px), 1fr));
+    gap: 0.6rem;
   }
   @media (max-width: 640px) {
     .tiles {

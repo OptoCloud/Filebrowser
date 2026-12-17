@@ -143,15 +143,15 @@
     border-right: 1px solid var(--border);
     position: fixed;
     inset: 0 auto 0 0;
-    width: 228px;
+    width: 208px;
     display: flex;
     flex-direction: column;
-    padding: 1.65rem 1rem 1rem;
+    padding: 1rem 0.7rem 0.65rem;
     overflow: auto;
     z-index: 30;
   }
   .workspace {
-    margin-left: 228px;
+    margin-left: 208px;
   }
   .brand,
   .links a,
@@ -163,9 +163,9 @@
   }
   .brand {
     padding: 0 0.65rem;
-    margin-bottom: 2.45rem;
+    margin-bottom: 1.35rem;
     color: var(--text);
-    font-size: 1.35rem;
+    font-size: 1.18rem;
     letter-spacing: -0.045em;
     font-weight: 750;
     overflow-wrap: anywhere;
@@ -174,14 +174,14 @@
     display: flex;
     flex: 1;
     flex-direction: column;
-    gap: 0.22rem;
+    gap: 0.1rem;
   }
   .links a {
     color: var(--muted);
-    border-radius: 9px;
-    font-size: 0.93rem;
+    border-radius: 7px;
+    font-size: 0.88rem;
     font-weight: 550;
-    padding: 0.78rem 0.9rem;
+    padding: 0.5rem 0.7rem;
   }
   .links a:hover {
     color: var(--text);
@@ -198,7 +198,7 @@
     text-transform: uppercase;
     letter-spacing: 0.12em;
     color: var(--muted);
-    margin: 1.4rem 0.9rem 0.5rem;
+    margin: 1rem 0.7rem 0.35rem;
   }
   .links .folder span,
   .account a span:last-child {
@@ -217,8 +217,8 @@
   }
   .account {
     border-top: 1px solid var(--border);
-    padding-top: 1rem;
-    margin-top: 1rem;
+    padding-top: 0.6rem;
+    margin-top: 0.65rem;
     gap: 0;
   }
   .account a {
@@ -257,6 +257,17 @@
   .menu-btn {
     display: none;
   }
+  @media (min-width: 851px) {
+    .links .folder {
+      margin-left: 1.15rem;
+      border-left: 1px solid var(--border);
+      border-radius: 0;
+      padding: 0.4rem 0.65rem;
+    }
+    .links .folder:hover {
+      border-color: var(--accent);
+    }
+  }
   @media (max-width: 850px) {
     .workspace {
       margin: 0;
@@ -283,6 +294,9 @@
       display: none;
       flex-basis: 100%;
       padding-top: 0.75rem;
+    }
+    .links a {
+      min-height: 42px;
     }
     .links.open {
       display: flex;

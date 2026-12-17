@@ -1,6 +1,9 @@
 <script lang="ts">
   // A small inline SVG icon set (Material-style paths).
   const paths: Record<string, string> = {
+    more: 'M4 10h4v4H4zm6 0h4v4h-4zm6 0h4v4h-4z',
+    pane: 'M2 4h20v16H2zm2 2v12h10V6zm12 0v12h4V6z',
+    parent: 'M11 21V7.8l-5.6 5.6L4 12l8-8 8 8-1.4 1.4L13 7.8V21z',
     shield: 'M12 2 3 6v6q1 7 9 10 8-3 9-10V6zm0 2 7 3v5q-1 5-7 8z',
     settings:
       'M10 2h4l.5 3 2 .9 2.6-1.4 2.4 4-2.4 2v3l2.4 2-2.4 4-2.6-1.4-2 .9-.5 3h-4l-.5-3-2-.9-2.6 1.4-2.4-4 2.4-2v-3l-2.4-2 2.4-4 2.6 1.4 2-.9zM12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8',

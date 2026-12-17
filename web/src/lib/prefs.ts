@@ -5,6 +5,7 @@
  */
 export const PREF = {
   view: 'fb.view',
+  details: 'fb.details',
   sortKey: 'fb.sort',
   sortAsc: 'fb.asc',
   /** The name last given on a drop link that asks for one. */

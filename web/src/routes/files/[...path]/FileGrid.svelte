@@ -1,7 +1,6 @@
 <script lang="ts">
   import type { ResolvedPathname } from '$app/types';
   import type { Entry } from '#lib/types.js';
-  import type { SortKey } from '#lib/sort.js';
   import { qs } from '#lib/api.js';
   import EntrySections from '#lib/components/EntrySections.svelte';
   import { formatSize, parentPath } from '#lib/format.js';
@@ -12,9 +11,6 @@
     folderSizes,
     searching,
     selected,
-    sortKey,
-    sortAsc,
-    setSort,
     entryHref,
     onEntryClick,
     toggle,
@@ -23,28 +19,12 @@
     folderSizes: Record<string, number> | null;
     searching: boolean;
     selected: ReadonlySet<string>;
-    sortKey: SortKey;
-    sortAsc: boolean;
-    setSort: (key: SortKey) => void;
     entryHref: (e: Entry) => ResolvedPathname;
     onEntryClick: (e: Entry, ev: MouseEvent) => void;
     toggle: (e: Entry, i: number, ev: MouseEvent) => void;
   } = $props();
 </script>
 
-<div class="sortbar row small">
-  <span class="muted">Sort:</span>
-  <button class="small ghost" class:on={sortKey === 'name'} onclick={() => setSort('name')}>
-    Name
-  </button>
-  <button class="small ghost" class:on={sortKey === 'size'} onclick={() => setSort('size')}>
-    Size
-  </button>
-  <button class="small ghost" class:on={sortKey === 'mtime'} onclick={() => setSort('mtime')}>
-    Date
-  </button>
-  <span>{sortAsc ? '▲' : '▼'}</span>
-</div>
 <EntrySections {entries}>
   {#snippet children(e, i)}
     <div class="tile" class:folder={e.is_dir} class:sel={selected.has(e.path)}>
@@ -65,7 +45,7 @@
       >
         <EntryThumb
           entry={e}
-          size={e.is_dir ? 30 : 52}
+          size={e.is_dir ? 24 : 52}
           src={'/api/thumb' + qs({ path: e.path, v: e.mtime })}
         />
         <div class="caption">
@@ -82,16 +62,9 @@
 </EntrySections>
 
 <style>
-  .sortbar .on {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .sortbar {
-    gap: 0.15rem;
-  }
   .tile {
     position: relative;
-    border-radius: 14px;
+    border-radius: 9px;
     overflow: hidden;
     background: var(--surface);
     border: 1px solid var(--border);
@@ -107,7 +80,7 @@
     background: var(--accent-soft);
   }
   .folder {
-    contain-intrinsic-size: auto 76px;
+    contain-intrinsic-size: auto 51px;
     --folder-color: #86a8ff;
   }
   .folder:nth-child(5n + 2) {
@@ -149,7 +122,7 @@
     outline-offset: -3px;
   }
   .caption {
-    padding: 0.8rem 1rem;
+    padding: 0.55rem 0.8rem;
     min-width: 0;
     font-size: 0.93rem;
   }
@@ -170,9 +143,9 @@
   .folder .tbtn {
     display: flex;
     align-items: center;
-    gap: 0.75rem;
-    min-height: 74px;
-    padding: 0.75rem 2.3rem 0.75rem 1rem;
+    gap: 0.5rem;
+    min-height: 51px;
+    padding: 0.5rem 2rem 0.5rem 0.8rem;
   }
   .folder .caption {
     padding: 0;
@@ -181,7 +154,7 @@
     .folder .tbtn {
       gap: 0.4rem;
       padding-left: 0.55rem;
-      min-height: 60px;
+      min-height: 48px;
     }
     .caption {
       padding: 0.65rem;
