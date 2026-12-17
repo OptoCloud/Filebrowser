@@ -103,11 +103,11 @@ jobs:
     steps:
       - name: Notify the deployment repository
         env:
-          GH_TOKEN: ${{ secrets.HOSTS_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
           DESTINATION: ${{ secrets.DEPLOY_REPOSITORY }}
         run: |
           if [[ -z "$DESTINATION" ]]; then echo "Deployment disabled"; exit 0; fi
-          : "${GH_TOKEN:?Missing HOSTS_DISPATCH_TOKEN}"
+          : "${GH_TOKEN:?Missing DEPLOY_DISPATCH_TOKEN}"
           name=${GITHUB_REPOSITORY##*/}
           gh api --method POST "repos/$DESTINATION/dispatches" \
             -f "event_type=${name,,}-published" \
