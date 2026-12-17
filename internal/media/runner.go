@@ -173,22 +173,22 @@ func bwrapArgs(bin, writeDir string, seccomp int) []string {
 
 // run executes cmd, returning stdout and a trimmed stderr in errors.
 func run(cmd *exec.Cmd) ([]byte, error) {
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
+	var stderr stderrBuffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &limitedBuffer{max: 8 << 10, buf: &stderr}
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return stdout.Bytes(), fmt.Errorf("%s: %w: %s", cmd.Args[0], err, bytes.TrimSpace(stderr.Bytes()))
+		return stdout.Bytes(), fmt.Errorf("%s: %w: %s", cmd.Args[0], err, bytes.TrimSpace(stderr.buf.Bytes()))
 	}
 	return stdout.Bytes(), nil
 }
 
-type limitedBuffer struct {
-	max int
-	buf *bytes.Buffer
+type stderrBuffer struct {
+	buf bytes.Buffer
 }
 
-func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if room := l.max - l.buf.Len(); room > 0 {
+func (l *stderrBuffer) Write(p []byte) (int, error) {
+	if room := (8 << 10) - l.buf.Len(); room > 0 {
 		l.buf.Write(p[:min(len(p), room)])
 	}
 	return len(p), nil

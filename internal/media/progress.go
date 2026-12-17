@@ -2,13 +2,10 @@ package media
 
 import (
 	"bufio"
-	"bytes"
 	"io"
 	"strconv"
 	"strings"
 )
-
-type bytesBuffer = bytes.Buffer
 
 // trackProgress reads ffmpeg "-progress" output and reports completion 0..1.
 func trackProgress(r io.Reader, duration float64, report func(float64)) {

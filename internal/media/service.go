@@ -291,8 +291,7 @@ func (s *Service) runJob(j *Job, in *Input, fi fs.FileInfo, probe *Probe, spec v
 	if err != nil {
 		return err
 	}
-	var stderr limitedBuffer
-	stderr.max, stderr.buf = 8<<10, new(bytesBuffer)
+	var stderr stderrBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return err

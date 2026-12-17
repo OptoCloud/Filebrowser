@@ -249,8 +249,8 @@ func (s *Service) scanKeyframes(ctx context.Context, path string, index int) ([]
 	// ffprobe writes a line per packet, which for a file of many small
 	// packets is far more than the file: it is read as it comes, keeping
 	// only the keyframes, and of those no more than a playable file has.
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedBuffer{max: 8 << 10, buf: &stderr}
+	var stderr stderrBuffer
+	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -284,7 +284,7 @@ func (s *Service) scanKeyframes(ctx context.Context, path string, index int) ([]
 		err = sc.Err()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: keyframe scan: %v: %s", ErrConvert, err, bytes.TrimSpace(stderr.Bytes()))
+		return nil, fmt.Errorf("%w: keyframe scan: %v: %s", ErrConvert, err, bytes.TrimSpace(stderr.buf.Bytes()))
 	}
 	sort.Float64s(kf)
 	return kf, nil
@@ -482,8 +482,7 @@ func (s *Service) hlsRun(ctx context.Context, h *hlsSession, r *hlsRun, userID i
 	if err != nil {
 		return err
 	}
-	var stderr limitedBuffer
-	stderr.max, stderr.buf = 8<<10, new(bytesBuffer)
+	var stderr stderrBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return err

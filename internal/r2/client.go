@@ -40,10 +40,6 @@ func New(endpoint, bucket string, creds Credentials) (*Client, error) {
 		}}}, nil
 }
 
-// Origin is the scheme and host uploads are sent to, for the pages'
-// Content-Security-Policy.
-func (c *Client) Origin() string { return c.endpoint.Scheme + "://" + c.endpoint.Host }
-
 // objectURL addresses key path-style: endpoint/bucket/key.
 func (c *Client) objectURL(key string, q url.Values) *url.URL {
 	u := *c.endpoint

@@ -211,3 +211,7 @@ func TestInspectArchive(t *testing.T) {
 		}
 	}
 }
+
+// Verify decides what a file is from its first bytes and its name. Formats
+// that can only be told with the file's size (binary STL) need VerifySize.
+func Verify(name string, head []byte) Type { return VerifySize(name, head, -1) }

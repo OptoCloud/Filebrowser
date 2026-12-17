@@ -283,10 +283,6 @@ func isBinarySTL(head []byte, size int64) bool {
 	return size == 84+50*int64(binary.LittleEndian.Uint32(head[80:84]))
 }
 
-// Verify decides what a file is from its first bytes and its name. Formats
-// that can only be told with the file's size (binary STL) need VerifySize.
-func Verify(name string, head []byte) Type { return VerifySize(name, head, -1) }
-
 // VerifySize is Verify for a file of a known size.
 func VerifySize(name string, head []byte, size int64) Type {
 	claimed, sniffed := MimeType(name), Sniff(head)

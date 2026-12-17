@@ -56,11 +56,6 @@ func InlineSafe(t string, allowPDF bool) bool {
 	return inlineSafe[t] || (allowPDF && t == "application/pdf")
 }
 
-// IsText reports whether a type is a plain-text format the UI may preview as text.
-func IsText(t string) bool {
-	return strings.HasPrefix(t, "text/") || t == "application/json" || t == "application/xml" || t == "application/x-subrip"
-}
-
 // Categories are the kinds of file a drop link can be limited to.
 var Categories = []string{"image", "video", "audio", "document", "archive"}
 
