@@ -95,26 +95,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: gh release create "$TAG" --verify-tag --generate-notes dist/*
 
-  notify:
-    needs: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    permissions: {}
-    steps:
-      - name: Notify the deployment repository
-        env:
-          GH_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
-          DESTINATION: ${{ secrets.DEPLOY_REPOSITORY }}
-        run: |
-          if [[ -z "$DESTINATION" ]]; then echo "Deployment disabled"; exit 0; fi
-          : "${GH_TOKEN:?Missing DEPLOY_DISPATCH_TOKEN}"
-          name=${GITHUB_REPOSITORY##*/}
-          gh api --method POST "repos/$DESTINATION/dispatches" \
-            -f "event_type=${name,,}-published" \
-            -f "client_payload[repository]=$GITHUB_REPOSITORY" \
-            -f "client_payload[ref]=$GITHUB_REF" \
-            -f "client_payload[sha]=$GITHUB_SHA"
-
   image:
     # Docker image (Debian 13 slim) for linux/amd64 and linux/arm64, only once the release is out.
     needs: release
