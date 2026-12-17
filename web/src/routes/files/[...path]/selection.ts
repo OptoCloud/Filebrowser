@@ -1,5 +1,6 @@
 import type { Entry } from '#lib/types.js';
 import { SvelteSet } from 'svelte/reactivity';
+
 export function createSelection(current: () => Entry[]) {
   const selected = new SvelteSet<string>();
   let anchor = -1;
@@ -7,7 +8,7 @@ export function createSelection(current: () => Entry[]) {
     anchor = -1;
     selected.clear();
   }
-  function toggle(e: Entry, i: number, ev: MouseEvent | KeyboardEvent) {
+  function toggle(e: Entry, i: number, ev: Pick<MouseEvent, 'shiftKey'>) {
     const entries = current();
     if (ev.shiftKey && anchor >= 0 && anchor < entries.length) {
       const [a, b] = anchor < i ? [anchor, i] : [i, anchor];

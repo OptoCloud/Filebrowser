@@ -1,6 +1,7 @@
 import { errorMessage, get, qs } from '#lib/api.js';
 import { LatestRequest } from '#lib/latest.js';
 import type { Entry } from '#lib/types.js';
+
 export function createSearch(
   folder: () => string,
   clearSelection: () => void,
