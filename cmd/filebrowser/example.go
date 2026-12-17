@@ -42,10 +42,9 @@ max_size = 107374182400 # bytes per file
 [media]
 ffmpeg = "/usr/lib/jellyfin-ffmpeg/ffmpeg"
 ffprobe = "/usr/lib/jellyfin-ffmpeg/ffprobe"
-# "bwrap" (Linux default) or "appcontainer" (Windows default); "none" requires
-# allow_unsandboxed = true. On Windows set ffmpeg/ffprobe to the .exe paths.
+# "bwrap" (Linux default) or "appcontainer" (Windows default); "none" requires dev mode.
+# On Windows set ffmpeg/ffprobe to the .exe paths.
 sandbox = "bwrap"
-# allow_unsandboxed = false
 max_jobs = 2
 max_jobs_per_user = 1
 job_timeout = "2h"

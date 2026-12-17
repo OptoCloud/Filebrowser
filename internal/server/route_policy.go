@@ -6,7 +6,7 @@ import (
 
 type RouteInfo struct {
 	Pattern string
-	Level   Level
+	routeSpec
 }
 
 type Level int
@@ -46,6 +46,6 @@ func (s *Server) handle(pattern string, h http.HandlerFunc, opts ...routeOpt) {
 	for _, o := range opts {
 		o(&spec)
 	}
-	s.Routes = append(s.Routes, RouteInfo{Pattern: pattern, Level: spec.level})
+	s.Routes = append(s.Routes, RouteInfo{Pattern: pattern, routeSpec: spec})
 	s.appMux.Handle(pattern, s.guard(spec, h))
 }

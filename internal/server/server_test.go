@@ -210,7 +210,7 @@ func TestEveryProtectedRouteRequiresSession(t *testing.T) {
 	c := h.app()
 	n := 0
 	for _, rt := range h.srv.Routes {
-		if rt.Level == Public {
+		if rt.level == Public {
 			continue
 		}
 		method, path, ok := strings.Cut(rt.Pattern, " ")

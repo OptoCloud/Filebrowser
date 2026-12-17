@@ -118,8 +118,6 @@ type Media struct {
 	// Sandbox is "bwrap" (default on Linux), "appcontainer" (default on
 	// Windows) or "none".
 	Sandbox string `toml:"sandbox"`
-	// AllowUnsandboxed permits sandbox = "none" outside dev mode.
-	AllowUnsandboxed bool `toml:"allow_unsandboxed"`
 	// Wrapper is an extra command prefix, e.g. ["sudo", "-n", "-u", "fbmedia"].
 	Wrapper        []string `toml:"wrapper"`
 	MaxJobs        int      `toml:"max_jobs"`
@@ -330,8 +328,8 @@ func (c Config) Validate() error {
 	default:
 		errs = append(errs, errors.New(`media.sandbox must be "bwrap", "appcontainer" or "none"`))
 	}
-	if c.Media.Sandbox == "none" && !c.Dev && !c.Media.AllowUnsandboxed {
-		errs = append(errs, errors.New(`media.sandbox = "none" runs ffmpeg on untrusted files without isolation; use "bwrap" (Linux) or "appcontainer" (Windows), or set media.allow_unsandboxed = true`))
+	if c.Media.Sandbox == "none" && !c.Dev {
+		errs = append(errs, errors.New(`media.sandbox = "none" runs ffmpeg on untrusted files without isolation; use "bwrap" (Linux) or "appcontainer" (Windows)`))
 	}
 	seen := map[string]bool{}
 	for _, o := range c.OIDC {
