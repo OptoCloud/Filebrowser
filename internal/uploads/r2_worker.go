@@ -16,6 +16,7 @@ import (
 	"filebrowser/internal/audit"
 	"filebrowser/internal/files"
 	"filebrowser/internal/r2"
+	"filebrowser/internal/shares"
 	"filebrowser/internal/store"
 )
 
@@ -24,6 +25,11 @@ func (r *R2) Run(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	for {
+		// This single worker owns pulling rows. A lost connection may have
+		// prevented the previous iteration from returning a row to the queue.
+		if err := r.store.RequeueInterruptedPulls(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("r2 interrupted pulls", "err", err)
+		}
 		ups, err := r.store.R2UploadsIn(ctx, store.R2Uploaded, 20)
 		if err != nil && ctx.Err() == nil {
 			slog.Error("r2 uploads", "err", err)
@@ -34,7 +40,7 @@ func (r *R2) Run(ctx context.Context) {
 			}
 			r.pullOne(ctx, up)
 		}
-		if len(ups) == 20 {
+		if len(ups) == 20 && ctx.Err() == nil {
 			continue
 		}
 		select {
@@ -55,7 +61,12 @@ func (r *R2) pullOne(ctx context.Context, up *store.R2Upload) {
 	var refused refusal
 	switch {
 	case err == nil:
-		_ = r.store.FinishR2Upload(bg, up.ID, store.R2Done, final, "")
+		if err := r.store.FinishR2Upload(bg, up.ID, store.R2Done, final, ""); err != nil {
+			slog.Error("r2 placement pending database confirmation", "upload", up.ID, "err", err)
+			// Leave pulling for RequeueInterruptedPulls with backoff.
+			return
+		}
+		_ = r.u.files.FS.Root().Remove(receipt(up))
 		r.u.files.Release(up.ID)
 		if err := r.client.Delete(bg, up.ObjectKey); err != nil {
 			slog.Warn("r2 delete after pull", "upload", up.ID, "err", err) // the bucket's lifecycle rule is the backstop
@@ -65,14 +76,16 @@ func (r *R2) pullOne(ctx context.Context, up *store.R2Upload) {
 		_, _ = r.store.MoveR2Upload(bg, up.ID, store.R2Pulling, store.R2Uploaded)
 	case errors.As(err, &refused):
 		r.fail(bg, up, refused.Error())
-	case up.Attempts+1 >= r2PullAttempts:
-		slog.Error("r2 pull failed for good", "upload", up.ID, "err", err)
-		r.fail(bg, up, "the file could not be fetched from the upload buffer")
 	default:
 		slog.Warn("r2 pull", "upload", up.ID, "attempt", up.Attempts+1, "err", err)
-		_ = r.store.RetryR2Upload(bg, up.ID, err.Error())
+		if err := r.store.RetryR2Upload(bg, up.ID, err.Error()); err != nil {
+			slog.Error("r2 retry pending", "upload", up.ID, "err", err)
+		}
 	}
 }
+
+// A completed move must survive a failed metadata commit and a worker restart.
+func receipt(up *store.R2Upload) string { return files.UploadsDir + "/r2-" + up.ID + ".placed" }
 
 // refusal is a reason a fetched file is not kept, to tell its uploader.
 type refusal string
@@ -84,16 +97,25 @@ func (e refusal) Error() string { return string(e) }
 func (r *R2) checkDestination(ctx context.Context, up *store.R2Upload) (*store.Share, error) {
 	if id, ok := ownerShare(up.Owner); ok {
 		sh, err := r.store.ShareByID(ctx, id)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
 		if err != nil {
 			return nil, refusal("the link no longer exists")
 		}
 		res, err := r.u.shares.ResolveStored(ctx, sh)
+		if err != nil && !errors.Is(err, shares.ErrInvalid) {
+			return nil, err
+		}
 		if err != nil || sh.OwnerID != up.UserID || sh.Kind != "upload" || !r.canWriteDestination(res.Access, res, up.DestDir) {
 			return nil, refusal("the destination is no longer shared")
 		}
 		return sh, nil
 	}
 	owner, err := r.store.UserByID(ctx, up.UserID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
 	if err != nil || owner.Disabled {
 		return nil, refusal("the account is unavailable")
 	}
@@ -109,6 +131,23 @@ func (r *R2) checkDestination(ctx context.Context, up *store.R2Upload) (*store.S
 
 // pull fetches the object of up into staging, checks it and places it.
 func (r *R2) pull(ctx context.Context, up *store.R2Upload) (string, error) {
+	root := r.u.files.FS.Root()
+	if saved, err := root.ReadFile(receipt(up)); err == nil {
+		final := string(saved)
+		if files.Parent(final) != up.DestDir {
+			return "", errors.New("invalid r2 placement receipt")
+		}
+		info, err := root.Lstat(final)
+		if err != nil {
+			return "", err
+		}
+		if !info.Mode().IsRegular() || info.Size() != up.Size {
+			return "", errors.New("r2 placement changed")
+		}
+		return final, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
 	share, err := r.checkDestination(ctx, up)
 	if err != nil {
 		return "", err
@@ -120,7 +159,6 @@ func (r *R2) pull(ctx context.Context, up *store.R2Upload) (string, error) {
 	}
 	stage, _ := r.u.files.FS.ReservedDir(dir, "uploads")
 	staged := stage + "/r2-" + up.ID
-	root := r.u.files.FS.Root()
 	f, err := root.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
 	if err != nil {
 		return "", err
@@ -167,6 +205,9 @@ func (r *R2) pull(ctx context.Context, up *store.R2Upload) (string, error) {
 		return "", err
 	}
 	placed = true
+	if err := root.WriteFile(receipt(up), []byte(final), 0600); err != nil {
+		slog.Error("cannot record r2 placement", "upload", up.ID, "err", err)
+	}
 	r.u.files.AddUsage(up.UserID, up.Size)
 	details := map[string]any{"size": up.Size, "via": "r2"}
 	action := audit.FileUpload
@@ -196,7 +237,11 @@ func (r *R2) copyChecked(w io.Writer, body io.Reader, up *store.R2Upload, parts 
 		}
 	}
 	// Nothing may follow the last part.
-	if n, _ := io.Copy(io.Discard, io.LimitReader(body, 1)); n != 0 || total != up.Size {
+	n, err := io.Copy(io.Discard, io.LimitReader(body, 1))
+	if err != nil {
+		return err
+	}
+	if n != 0 || total != up.Size {
 		return fmt.Errorf("the object is not %d bytes", up.Size)
 	}
 	return nil

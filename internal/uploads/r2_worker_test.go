@@ -1,6 +1,8 @@
 package uploads
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -34,6 +36,45 @@ func TestR2DropDestination(t *testing.T) {
 	up := &store.R2Upload{UserID: user.ID, Owner: shareOwner(sh.ID), DestDir: "inbox/child"}
 	if _, err := r.checkDestination(ctx, up); err != nil {
 		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	var denied refusal
+	if _, err := r.checkDestination(cancelled, up); err == nil || errors.As(err, &denied) {
+		t.Fatalf("lookup failure became a permanent refusal: %v", err)
+	}
+	if err := db.FinishR2Upload(ctx, "missing", store.R2Done, "inbox/placed", ""); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing row accepted as committed: %v", err)
+	}
+	up.ID = "abc123"
+	up.DestDir = "inbox"
+	if err := os.WriteFile(filepath.Join(root, "inbox", "placed"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.fs.Root().WriteFile(receipt(up), []byte("inbox/placed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if path, err := r.pull(ctx, up); err != nil || path != "inbox/placed" {
+		t.Fatalf("resume: %s %v", path, err)
+	}
+	if err := db.CreateR2Upload(ctx, up); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.MoveR2Upload(ctx, up.ID, store.R2Uploading, store.R2Pulling); err != nil || !ok {
+		t.Fatalf("setup: %v", err)
+	}
+	if err := db.RequeueInterruptedPulls(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := db.R2UploadsIn(ctx, store.R2Uploaded, 20); err != nil || len(rows) != 0 {
+		t.Fatalf("no retry backoff: %v", err)
+	}
+	restored, err := db.R2Upload(ctx, up.ID)
+	if err != nil || restored.State != store.R2Uploaded {
+		t.Fatalf("did not recover interrupted pull: %v", err)
+	}
+	if final, err := r.pull(ctx, restored); err != nil || final != "inbox/placed" {
+		t.Fatalf("placement lost after restart: %v", err)
 	}
 	up.DestDir = "other"
 	if _, err := r.checkDestination(ctx, up); err == nil {

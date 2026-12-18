@@ -218,6 +218,9 @@ func (s *Service) ResolveStored(ctx context.Context, sh *store.Share) (*Resolved
 		return nil, ErrInvalid
 	}
 	owner, err := s.Store.UserByID(ctx, sh.OwnerID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
 	if err != nil || owner.Disabled {
 		return nil, ErrInvalid
 	}

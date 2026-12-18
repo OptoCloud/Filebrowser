@@ -38,8 +38,6 @@ const (
 	r2PresignTTL = 15 * time.Minute
 	// r2MaxParts is the most parts S3 allows in an upload.
 	r2MaxParts = 10000
-	// r2PullAttempts is how often a pull is tried before the upload fails.
-	r2PullAttempts = 5
 )
 
 // R2 is the bucket side of Uploads; nil without a bucket.
@@ -122,11 +120,14 @@ func (r *R2) expire(ctx context.Context, up *store.R2Upload, why string) {
 
 // fail ends an upload whose object exists (or may): the object is deleted.
 func (r *R2) fail(ctx context.Context, up *store.R2Upload, why string) {
+	if err := r.store.FinishR2Upload(ctx, up.ID, store.R2Failed, "", why); err != nil {
+		slog.Error("r2 failure not recorded", "upload", up.ID, "err", err)
+		return
+	}
 	if err := r.client.Delete(ctx, up.ObjectKey); err != nil {
 		slog.Warn("r2 delete", "upload", up.ID, "err", err)
 	}
 	_ = r.client.AbortMultipartUpload(ctx, up.ObjectKey, up.UploadID)
-	_ = r.store.FinishR2Upload(ctx, up.ID, store.R2Failed, "", why)
 	r.release(ctx, up)
 }
 

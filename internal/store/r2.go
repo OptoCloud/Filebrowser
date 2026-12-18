@@ -71,9 +71,8 @@ func (s *Store) SetR2Parts(ctx context.Context, id string, parts []byte) error {
 
 // FinishR2Upload ends an upload in state (done, failed or expired).
 func (s *Store) FinishR2Upload(ctx context.Context, id, state, finalPath, errText string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE r2_uploads SET state = $2, final_path = $3, error = $4, updated_at = now() WHERE id = $1`,
-		id, state, finalPath, errText)
-	return err
+	return affected(s.pool.Exec(ctx, `UPDATE r2_uploads SET state = $2, final_path = $3, error = $4, updated_at = now() WHERE id = $1`,
+		id, state, finalPath, errText))
 }
 
 // RetryR2Upload puts a pull that failed back in line, counting the attempt.
@@ -83,9 +82,18 @@ func (s *Store) RetryR2Upload(ctx context.Context, id, errText string) error {
 	return err
 }
 
+// RequeueInterruptedPulls is called only between batches by the sole R2 worker.
+func (s *Store) RequeueInterruptedPulls(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, `UPDATE r2_uploads SET state='uploaded', attempts=attempts+1, updated_at=now()
+        WHERE state='pulling'`)
+	return err
+}
+
 // R2UploadsIn lists the uploads in a state, oldest first.
 func (s *Store) R2UploadsIn(ctx context.Context, state string, limit int) ([]*R2Upload, error) {
-	return queryAll[R2Upload](ctx, s, `SELECT `+r2Cols+` FROM r2_uploads WHERE state = $1 ORDER BY updated_at LIMIT $2`, state, limit)
+	return queryAll[R2Upload](ctx, s, `SELECT `+r2Cols+` FROM r2_uploads WHERE state = $1
+        AND (state <> 'uploaded' OR attempts = 0 OR updated_at <= now() - least(attempts,10) * interval '30 seconds')
+        ORDER BY updated_at LIMIT $2`, state, limit)
 }
 
 // R2UploadsPending lists the uploads that hold quota and bucket space.
