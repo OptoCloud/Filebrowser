@@ -40,7 +40,7 @@
     read: 'List and download',
     upload: 'Upload and make folders',
     modify: 'Rename, move and delete',
-    share: 'Make and revoke share links',
+    share: 'Make and revoke share links (drop links also need upload)',
   };
   const expiries = [
     { label: 'Never', value: 0 },
@@ -110,7 +110,8 @@
   {#if !admin}
     <p class="muted small">
       For scripts and other software: a token works in the folders you choose, for what you allow,
-      and cannot sign in or change your account. Send it as
+      and cannot sign in or change your account. Links made with a token stop working when it is
+      revoked or expires. Send it as
       <code>Authorization: Bearer &lt;token&gt;</code>.
     </p>
   {/if}

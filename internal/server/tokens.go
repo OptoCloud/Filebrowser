@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -30,7 +31,11 @@ const (
 	capRead   = "read"   // list, search, download
 	capUpload = "upload" // upload files and make folders
 	capModify = "modify" // rename, move, delete
-	capShare  = "share"  // make and revoke share links
+	// capShare: make and revoke share links. A download link shows the files
+	// to whoever has it, the token's holder included; a drop link takes
+	// uploads, so making one also needs capUpload. The links are the token's
+	// and end with it (see store.Share.TokenID).
+	capShare = "share"
 )
 
 var tokenCaps = []string{capRead, capUpload, capModify, capShare}
@@ -254,11 +259,19 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request, owner int64
 	if !ok {
 		return
 	}
-	if err := s.store.RevokeAPIToken(r.Context(), owner, id, time.Now()); err != nil {
+	now := time.Now()
+	if err := s.store.RevokeAPIToken(r.Context(), owner, id, now); err != nil {
 		httpx.FileError(w, r, err)
 		return
 	}
-	s.audit.Log(r.Context(), audit.TokenRevoked, "", map[string]any{"id": id})
+	// The links made with the token go with it. They have stopped working
+	// already, however the token ended (store.Share.TokenEnded); this lists
+	// them as revoked.
+	links, err := s.store.RevokeTokenShares(r.Context(), id, now)
+	if err != nil {
+		slog.Warn("revoking the links of a revoked API token", "token_id", id, "err", err)
+	}
+	s.audit.Log(r.Context(), audit.TokenRevoked, "", map[string]any{"id": id, "shares_revoked": links})
 	httpx.OK(w)
 }
 

@@ -48,6 +48,11 @@ func (s *Server) cleanup(ctx context.Context) {
 			slog.Info("trash purged", "count", n)
 		}
 	}
+	if n, err := s.shares.UpgradeFileIDs(ctx); err != nil {
+		slog.Error("share file identities", "err", err)
+	} else if n > 0 {
+		slog.Info("share file identities completed", "count", n)
+	}
 	// Keep expired/revoked shares for 30 days for the owner's reference.
 	if _, err := s.store.DeleteSharesExpiredBefore(ctx, now.AddDate(0, 0, -keepEndedDays)); err != nil {
 		slog.Error("share cleanup", "err", err)

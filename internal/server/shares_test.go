@@ -1,9 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"filebrowser/internal/auth"
+	"filebrowser/internal/files"
 	"filebrowser/internal/store"
 )
 
@@ -116,6 +121,47 @@ func TestSignedLinkBoundToFileIdentity(t *testing.T) {
 	}
 }
 
+// A share and a signed link whose file is gone stay dead when a later file at
+// the path is given the inode number of the deleted one, as ext4 and XFS do
+// at once: the number is not the whole identity.
+func TestLinksNotRevivedByRecycledInode(t *testing.T) {
+	h := newHarness(t)
+	h.user("kai", "admin")
+	write(t, h.root, "kai/report.pdf", "%PDF-1.4 original")
+	c := h.login("kai")
+	share := shareLink(t, c.do("POST", "/api/shares", map[string]any{"path": "kai/report.pdf"}))
+	signed := strings.TrimPrefix(decode[map[string]string](t, c.do("POST", "/api/files/preview-url", map[string]string{"path": "kai/report.pdf"}))["url"], shareOrigin)
+	expect(t, h.share().do("GET", share+"/file", nil), 200)
+	expect(t, h.share().do("GET", signed, nil), 200)
+	inode := func() string {
+		id, err := h.srv.files.FS.FileID("kai/report.pdf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := strings.SplitN(id, ":", 3)
+		return strings.Join(parts[:min(len(parts), 2)], ":")
+	}
+	was, reused := inode(), false
+	// Deleted for good, as a purge of the trash does, and another file made
+	// in its place: until one gets the old number, where the filesystem
+	// hands numbers out again at all.
+	for i := 0; i < 50 && !reused; i++ {
+		if err := os.Remove(filepath.Join(h.root, "kai", "report.pdf")); err != nil {
+			t.Fatal(err)
+		}
+		write(t, h.root, "kai/report.pdf", "%PDF-1.4 unshared "+strconv.Itoa(i))
+		reused = was != "" && inode() == was
+	}
+	for _, link := range []string{share + "/file", share + "/api/info", signed} {
+		if rec := h.share().do("GET", link, nil); rec.Code != 404 || strings.Contains(rec.Body.String(), "unshared") {
+			t.Errorf("%s served the later file (inode number reused: %v): %d %q", link, reused, rec.Code, rec.Body.String())
+		}
+	}
+	if !reused {
+		t.Logf("the filesystem did not give the inode number %q to a later file: the links were dead by the number alone", was)
+	}
+}
+
 // The cookie that lets a browser go on using a download it was counted for
 // runs out, so a copy of it is not a pass for as long as the link lasts.
 func TestShareCountedCookieExpires(t *testing.T) {
@@ -142,4 +188,364 @@ func TestShareCountedCookieExpires(t *testing.T) {
 	sig := h.srv.keys.Sign("share-counted", []byte(strconv.FormatInt(sh[0].ID, 10)))
 	old.cookies[counted.Name] = &http.Cookie{Name: counted.Name, Value: base64.RawURLEncoding.EncodeToString(sig)}
 	expect(t, old.do("GET", "/s/"+token+"/file", nil), 410)
+}
+
+// bearer is a client that sends an API token, as a script does.
+func (h *harness) bearer(tok string) *client {
+	a := h.app()
+	a.origin = "" // no browser, no Origin
+	a.headers["Authorization"] = "Bearer " + tok
+	return a
+}
+
+// apiToken makes an API token for u in the store, valid for ttl (0: for good).
+func (h *harness) apiToken(u *store.User, ttl time.Duration, paths []string, caps ...string) (string, *store.APIToken) {
+	h.t.Helper()
+	raw := tokenPrefix + auth.NewToken(32)
+	tk := &store.APIToken{UserID: u.ID, Name: "test", TokenHash: h.srv.keys.HashToken(raw), Hint: raw[:8], Paths: paths, Caps: caps}
+	if ttl > 0 {
+		exp := time.Now().Add(ttl)
+		tk.ExpiresAt = &exp
+	}
+	if err := h.store.CreateAPIToken(context.Background(), tk); err != nil {
+		h.t.Fatal(err)
+	}
+	return raw, tk
+}
+
+// shareLink is the path on the share origin of the link a create call answered with.
+func shareLink(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	expect(t, rec, 200)
+	return strings.TrimPrefix(decode[map[string]any](t, rec)["url"].(string), shareOrigin)
+}
+
+// A token publishes no more than it may do itself: a drop link takes uploads,
+// so the capability to share is not enough to make one.
+func TestTokenDropLinkNeedsUpload(t *testing.T) {
+	h := newHarness(t)
+	u := h.user("nia", "user", store.Grant{Path: "nia", Permission: "write"})
+	write(t, h.root, "nia/inbox/a.txt", "a")
+	sharer, _ := h.apiToken(u, 0, []string{"nia"}, capShare)
+	both, _ := h.apiToken(u, 0, []string{"nia"}, capShare, capUpload)
+
+	rec := h.bearer(sharer).do("POST", "/api/shares", map[string]any{"path": "nia/inbox", "kind": "upload"})
+	if rec.Code != 403 || !strings.Contains(rec.Body.String(), "token_scope") {
+		t.Fatalf("drop link with a share-only token: %d %s", rec.Code, rec.Body.String())
+	}
+	if list, err := h.store.Shares(context.Background(), u.ID); err != nil || len(list) != 0 {
+		t.Fatalf("a refused drop link was stored: %v %v", list, err)
+	}
+	// What the capability is for still works, and a token that may upload
+	// may make a drop link.
+	expect(t, h.share().do("GET", shareLink(t, h.bearer(sharer).do("POST", "/api/shares", map[string]any{"path": "nia/inbox/a.txt"}))+"/api/info", nil), 200)
+	drop := shareLink(t, h.bearer(both).do("POST", "/api/shares", map[string]any{"path": "nia/inbox", "kind": "upload"}))
+	expect(t, h.share().do("GET", drop+"/api/info", nil), 200)
+}
+
+// The links a token made are the token's: they end when it is revoked or
+// expires, and a link made in a session is no token's.
+func TestTokenSharesEndWithToken(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	u := h.user("odo", "user", store.Grant{Path: "odo", Permission: "write"})
+	write(t, h.root, "odo/a.txt", "a")
+	write(t, h.root, "odo/in/keep", "")
+	c := h.session(u, time.Minute)
+	raw, tk := h.apiToken(u, 0, []string{"odo"}, capShare, capUpload)
+	brief, btk := h.apiToken(u, 3*time.Second, []string{"odo"}, capShare, capUpload)
+
+	down := shareLink(t, h.bearer(raw).do("POST", "/api/shares", map[string]any{"path": "odo/a.txt"}))
+	drop := shareLink(t, h.bearer(raw).do("POST", "/api/shares", map[string]any{"path": "odo/in", "kind": "upload"}))
+	// The one-request upload that answers with a link ties it too.
+	var form bytes.Buffer
+	mw := multipart.NewWriter(&form)
+	fw, _ := mw.CreateFormFile("file", "shot.txt")
+	fw.Write([]byte("pixels"))
+	mw.Close()
+	up := h.bearer(raw)
+	up.headers["Content-Type"] = mw.FormDataContentType()
+	rec := up.do("POST", "/api/v1/upload?dir=odo&share=1", form.Bytes())
+	expect(t, rec, 201)
+	shot := strings.TrimPrefix(decode[map[string]any](t, rec)["url"].(string), shareOrigin)
+	rec = h.bearer(brief).do("POST", "/api/shares", map[string]any{"path": "odo/a.txt", "expires_in": 3600})
+	short := shareLink(t, rec)
+	// A link is not said to last longer than the token it ends with.
+	made := decode[struct {
+		Share struct {
+			ExpiresAt time.Time `json:"expires_at"`
+		} `json:"share"`
+	}](t, rec).Share.ExpiresAt
+	if made.IsZero() || made.After(*btk.ExpiresAt) {
+		t.Errorf("link of a token that expires %v says it expires %v", btk.ExpiresAt, made)
+	}
+	// And should a link of the token's say more all the same, the token's
+	// end is still its end.
+	longer := auth.NewToken(18)
+	if err := h.store.CreateShare(ctx, &store.Share{TokenHash: h.srv.keys.HashToken(longer), OwnerID: u.ID, Path: "odo/a.txt", Kind: "download",
+		ExpiresAt: time.Now().Add(time.Hour), TokenID: &btk.ID}); err != nil {
+		t.Fatal(err)
+	}
+	own := shareLink(t, c.do("POST", "/api/shares", map[string]any{"path": "odo/a.txt"}))
+	for _, link := range []string{down, drop, shot, short, "/s/" + longer, own} {
+		expect(t, h.share().do("GET", link+"/api/info", nil), 200)
+	}
+
+	// Expiry of the token ends its links, with nobody doing anything.
+	time.Sleep(time.Until(*btk.ExpiresAt) + 200*time.Millisecond)
+	for _, link := range []string{short, "/s/" + longer} {
+		expect(t, h.share().do("GET", link+"/api/info", nil), 404)
+		expect(t, h.share().do("GET", link+"/file", nil), 404)
+	}
+
+	// Revoking the token revokes its links, of both kinds.
+	expect(t, c.do("DELETE", "/api/me/tokens/"+itoa(tk.ID), nil), 200)
+	for _, link := range []string{down, drop, shot} {
+		expect(t, h.share().do("GET", link+"/api/info", nil), 404)
+	}
+	expect(t, h.share().do("GET", down+"/file", nil), 404)
+	dropper := h.share()
+	dropper.headers["X-Share-Token"] = strings.TrimPrefix(drop, "/s/")
+	if rec, _ = dropper.tusUpload("/_upload/", "", "late.txt", "x"); rec.Code < 400 {
+		t.Errorf("upload through the drop link of a revoked token: %d", rec.Code)
+	}
+	expect(t, h.share().do("GET", own+"/api/info", nil), 200)
+
+	// The owner's list tells them so: revoked with the token, or (the links
+	// of the one that expired) ended with it.
+	active, ended := 0, 0
+	for _, sh := range decode[[]map[string]any](t, c.do("GET", "/api/shares", nil)) {
+		switch {
+		case sh["active"] == true:
+			active++
+			if sh["token_id"] != nil {
+				t.Errorf("a share of an ended token is listed as active: %v", sh)
+			}
+		case sh["token_id"] == nil:
+			t.Errorf("the session's share is listed as ended: %v", sh)
+		case sh["token_id"] == float64(tk.ID) && sh["revoked_at"] == nil:
+			t.Errorf("a share of the revoked token is not listed as revoked: %v", sh)
+		case sh["ended"] == endedToken:
+			ended++
+		}
+	}
+	if active != 1 || ended != 1 {
+		t.Errorf("active shares = %d, ended with their token = %d; want the one made in the session, and the one that still had time left", active, ended)
+	}
+
+	// A token ended some other way (here: in the store, as an account
+	// recovery does) takes its links with it all the same.
+	other, otk := h.apiToken(u, 0, []string{"odo"}, capShare)
+	link := shareLink(t, h.bearer(other).do("POST", "/api/shares", map[string]any{"path": "odo/a.txt"}))
+	expect(t, h.share().do("GET", link+"/api/info", nil), 200)
+	if err := h.store.RevokeAPIToken(ctx, u.ID, otk.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, h.share().do("GET", link+"/api/info", nil), 404)
+}
+
+// A link name stays with the user who used it: nobody else can take it over
+// when its share is revoked, or learn from the refusal whether it is in use.
+func TestLinkNamesStayWithTheirUser(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	ann := h.user("ann", "user", store.Grant{Path: "ann", Permission: "write"})
+	h.user("bob", "user", store.Grant{Path: "bob", Permission: "write"})
+	os.MkdirAll(filepath.Join(h.root, "ann", "inbox"), 0o755)
+	os.MkdirAll(filepath.Join(h.root, "bob", "inbox"), 0o755)
+	a, b := h.login("ann"), h.login("bob")
+	mine := map[string]any{"path": "ann/inbox", "kind": "upload", "slug": "press-kit"}
+	theirs := map[string]any{"path": "bob/inbox", "kind": "upload", "slug": "press-kit"}
+
+	expect(t, a.do("POST", "/api/shares", mine), 200)
+	inUse := b.do("POST", "/api/shares", theirs)
+	expect(t, inUse, 400)
+
+	// Revoked: the name leads nowhere, and still not to bob. He is told the
+	// same as before, so the answer does not show the moment it was retired.
+	list := decode[[]map[string]any](t, a.do("GET", "/api/shares", nil))
+	expect(t, a.do("DELETE", "/api/shares/"+itoa(int64(list[0]["id"].(float64))), nil), 200)
+	expect(t, h.share().do("GET", "/s/press-kit/api/info", nil), 404)
+	retired := b.do("POST", "/api/shares", theirs)
+	expect(t, retired, 400)
+	if retired.Body.String() != inUse.Body.String() {
+		t.Errorf("the refusal tells a name in use (%s) from a retired one (%s)", inUse.Body.String(), retired.Body.String())
+	}
+	expect(t, h.share().do("GET", "/s/press-kit/api/info", nil), 404)
+	// Its own user may use it again, and bob is as free as ever to pick another.
+	expect(t, a.do("POST", "/api/shares", mine), 200)
+	expect(t, b.do("POST", "/api/shares", map[string]any{"path": "bob/inbox", "kind": "upload", "slug": "bobs-kit"}), 200)
+
+	// Deleting the account does not hand its names out either.
+	if _, err := h.store.DeleteUser(ctx, ann.ID); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, h.share().do("GET", "/s/press-kit/api/info", nil), 404)
+	expect(t, b.do("POST", "/api/shares", theirs), 400)
+
+	// Only a name whose time is over is anyone's again: here one that was on
+	// a share due to expire longer ago than names are kept.
+	old := &store.Share{TokenHash: []byte(auth.NewToken(24)), OwnerID: h.user("cy", "admin").ID, Path: "bob", IsDir: true, Kind: "download",
+		Slug: "long-gone", ExpiresAt: time.Now().Add(-store.ShareNameQuarantine - time.Hour)}
+	if err := h.store.CreateShare(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.RevokeShare(ctx, old.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, b.do("POST", "/api/shares", map[string]any{"path": "bob/inbox", "kind": "upload", "slug": "long-gone"}), 200)
+}
+
+// Asking for link names is limited per account: each answer says whether
+// someone has the name.
+func TestLinkNameProbingIsLimited(t *testing.T) {
+	h := newHarness(t)
+	dee := h.user("dee", "user", store.Grant{Path: "dee", Permission: "write"})
+	h.user("eli", "user", store.Grant{Path: "eli", Permission: "write"})
+	write(t, h.root, "dee/a.txt", "a")
+	write(t, h.root, "eli/a.txt", "a")
+	d := h.login("dee")
+	last := 0
+	for i := range shareNames.burst + 3 {
+		last = d.do("POST", "/api/shares", map[string]any{"path": "dee/a.txt", "slug": "guess-" + strconv.Itoa(i)}).Code
+	}
+	if last != http.StatusTooManyRequests {
+		t.Fatalf("link names asked for without limit: last status %d", last)
+	}
+	// From another address too: the limit is the account's. Links without a
+	// name, and other accounts, are not held up.
+	elsewhere := h.session(dee, time.Minute)
+	elsewhere.ip = "198.51.100.9"
+	expect(t, elsewhere.do("POST", "/api/shares", map[string]any{"path": "dee/a.txt", "slug": "one-more"}), 429)
+	expect(t, d.do("POST", "/api/shares", map[string]any{"path": "dee/a.txt"}), 200)
+	expect(t, h.login("eli").do("POST", "/api/shares", map[string]any{"path": "eli/a.txt", "slug": "elis-own"}), 200)
+}
+
+// A share lasts while its owner could make it again: with write access to
+// what it shares. Reduced to reading, the owner loses the links of both kinds.
+func TestShareNeedsOwnersWriteAccess(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	u := h.user("gil", "user", store.Grant{Path: "gil", Permission: "write"})
+	write(t, h.root, "gil/docs/a.txt", "a")
+	c := h.login("gil")
+	file := shareLink(t, c.do("POST", "/api/shares", map[string]any{"path": "gil/docs/a.txt"}))
+	dir := shareLink(t, c.do("POST", "/api/shares", map[string]any{"path": "gil/docs"}))
+	drop := shareLink(t, c.do("POST", "/api/shares", map[string]any{"path": "gil/docs", "kind": "upload"}))
+	all := []string{file, dir, drop}
+	check := func(when string, status int) {
+		t.Helper()
+		for _, link := range all {
+			if rec := h.share().do("GET", link+"/api/info", nil); rec.Code != status {
+				t.Errorf("%s: %s = %d, want %d", when, link, rec.Code, status)
+			}
+		}
+		for _, get := range []string{file + "/file", dir + "/api/list", dir + "/zip", dir + "/file?path=a.txt"} {
+			if rec := h.share().do("GET", get, nil); rec.Code != status {
+				t.Errorf("%s: %s = %d, want %d", when, get, rec.Code, status)
+			}
+		}
+	}
+	// What the lists say of the links: the owner's own, and the admin's of everyone's.
+	admin := h.session(h.user("root", "admin"), time.Minute)
+	listed := func(when string, active bool, ended any) {
+		t.Helper()
+		for who, rec := range map[string]*httptest.ResponseRecorder{"owner": c.do("GET", "/api/shares", nil), "admin": admin.do("GET", "/api/shares?all=1", nil)} {
+			list := decode[[]map[string]any](t, rec)
+			if len(list) != len(all) {
+				t.Fatalf("%s: %s lists %d shares, want %d", when, who, len(list), len(all))
+			}
+			for _, sh := range list {
+				if sh["active"] != active || sh["ended"] != ended {
+					t.Errorf("%s: %s is told active=%v ended=%v, want %v %v", when, who, sh["active"], sh["ended"], active, ended)
+				}
+			}
+		}
+	}
+	check("with the write grant", 200)
+	listed("with the write grant", true, nil)
+	if err := h.store.SetGrants(ctx, u.ID, []store.Grant{{Path: "gil", Permission: "read"}}); err != nil {
+		t.Fatal(err)
+	}
+	check("reduced to reading", 404)
+	listed("reduced to reading", false, endedAccess)
+	// Write access elsewhere is not write access to what is shared.
+	if err := h.store.SetGrants(ctx, u.ID, []store.Grant{{Path: "gil", Permission: "read"}, {Path: "gil/other", Permission: "write"}}); err != nil {
+		t.Fatal(err)
+	}
+	check("with write access elsewhere", 404)
+	// The grant is looked at on each use, so giving it back brings them back.
+	if err := h.store.SetGrants(ctx, u.ID, []store.Grant{{Path: "gil", Permission: "write"}}); err != nil {
+		t.Fatal(err)
+	}
+	check("with the write grant back", 200)
+}
+
+// A share stored with an identity that says less than identities do now
+// (made by an earlier version) still works for its file, and is given the
+// fuller one; an identity that disagrees ends it.
+func TestShareFileIdentityUpgrade(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	u := h.user("hal", "user", store.Grant{Path: "hal", Permission: "write"})
+	write(t, h.root, "hal/a.txt", "a")
+	write(t, h.root, "hal/b.txt", "b")
+	c := h.login("hal")
+	stored := func(link string) *store.Share {
+		t.Helper()
+		list, err := h.store.Shares(ctx, u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sh := range list {
+			if bytes.Equal(sh.TokenHash, h.srv.keys.HashToken(strings.TrimPrefix(link, "/s/"))) {
+				return sh
+			}
+		}
+		t.Fatalf("no share for %s", link)
+		return nil
+	}
+	la := shareLink(t, c.do("POST", "/api/shares", map[string]any{"path": "hal/a.txt"}))
+	lb := shareLink(t, c.do("POST", "/api/shares", map[string]any{"path": "hal/b.txt"}))
+	full := stored(la).FileID
+	if full == "" {
+		t.Skip("no file identities on this platform")
+	}
+	// The identities of earlier versions: none, and the first two parts.
+	olds := []string{""}
+	if parts := strings.Split(full, ":"); len(parts) > 2 {
+		olds = append(olds, strings.Join(parts[:2], ":"))
+	}
+	for _, old := range olds {
+		if err := h.store.SetShareFileID(ctx, stored(la).ID, stored(la).FileID, old); err != nil {
+			t.Fatal(err)
+		}
+		if got := stored(la).FileID; got != old {
+			t.Fatalf("stored identity = %q, want %q", got, old)
+		}
+		expect(t, h.share().do("GET", la+"/file", nil), 200)
+		if got := stored(la).FileID; got != full {
+			t.Errorf("identity %q was not completed on use: %q, want %q", old, got, full)
+		}
+		// Without anyone opening the link, the sweep does the same.
+		if err := h.store.SetShareFileID(ctx, stored(la).ID, full, old); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := h.srv.shares.UpgradeFileIDs(ctx); err != nil || n != 1 {
+			t.Errorf("UpgradeFileIDs = %d, %v; want 1", n, err)
+		}
+		if got := stored(la).FileID; got != full {
+			t.Errorf("identity %q was not completed by the sweep: %q, want %q", old, got, full)
+		}
+	}
+	// The same inode with another birth is another file: one more part that
+	// differs is enough.
+	other := stored(lb)
+	if err := h.store.SetShareFileID(ctx, other.ID, other.FileID, other.FileID+":b0.0"); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, h.share().do("GET", lb+"/file", nil), 404)
+	if same, _ := files.SameFileID(other.FileID+":b0.0", other.FileID); same {
+		t.Error("an identity that says more than the file does was accepted")
+	}
 }

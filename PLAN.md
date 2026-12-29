@@ -105,6 +105,9 @@ internet -> Cloudflare Tunnel -> Go binary (unprivileged LXC on pve01)
 - 128+ bit random tokens, stored hashed. Mandatory expiry (configurable max).
 - Scoped to exactly one file or folder via `os.Root`.
 - Rate-limited per IP to prevent token brute force.
+- Valid only while the owner has write access to the shared path (checked on every use), and only for the file it was made for (device, inode, creation time and generation; volume and file ID on Windows).
+- Made with an API token: needs `share`, and `upload` too for a drop link; ends with the token.
+- Link names stay with the user who used them for a year past the link's expiry; asking for names is rate-limited per account and refused in one way.
 - Media on share links: direct play only, no transcoding.
 
 ### Untrusted media processing

@@ -151,6 +151,9 @@ export interface Share {
   revoked_at: string | null;
   name: string;
   active: boolean;
+  /** Why a share that is not revoked, expired or used up does not work: its
+   * API token ended, or its owner lost write access to what it shares. */
+  ended?: 'token' | 'access';
   has_password: boolean;
   owner?: string;
   /** Drop links: limits (0 or empty is the server default) and what was accepted. */
@@ -166,6 +169,8 @@ export interface Share {
   title: string;
   note: string;
   ask_name: boolean;
+  /** The API token the share was made with, if any: the share ends with it. */
+  token_id: number | null;
 }
 
 export interface ApiToken {

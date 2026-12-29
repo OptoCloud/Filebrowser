@@ -18,18 +18,31 @@ type shareView struct {
 	*store.Share
 	Name   string `json:"name"`
 	Active bool   `json:"active"`
-	HasPW  bool   `json:"has_password"`
-	Owner  string `json:"owner,omitempty"`
+	// Ended says why a share that is neither revoked, expired nor used up
+	// does not work (see shares.ResolveStored): endedToken or endedAccess.
+	Ended string `json:"ended,omitempty"`
+	HasPW bool   `json:"has_password"`
+	Owner string `json:"owner,omitempty"`
 }
+
+const (
+	endedToken  = "token"  // the API token it was made with was revoked or has expired
+	endedAccess = "access" // its owner no longer has write access to what it shares
+)
 
 func viewShare(sh *store.Share) shareView {
 	name := files.Base(sh.Path)
 	if name == "" {
 		name = "/"
 	}
-	return shareView{Share: sh, Name: name, HasPW: sh.PasswordHash != "",
-		Active: sh.RevokedAt == nil && time.Now().Before(sh.ExpiresAt) &&
+	now := time.Now()
+	v := shareView{Share: sh, Name: name, HasPW: sh.PasswordHash != "",
+		Active: sh.RevokedAt == nil && now.Before(sh.ExpiresAt) &&
 			(sh.MaxDownloads == 0 || sh.DownloadCount < sh.MaxDownloads)}
+	if v.Active && sh.TokenEnded(now) {
+		v.Active, v.Ended = false, endedToken
+	}
+	return v
 }
 
 func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
@@ -44,7 +57,7 @@ func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
 		httpx.InternalError(w, r, err)
 		return
 	}
-	names := map[int64]string{}
+	names, owners := map[int64]string{}, map[int64]*store.User{}
 	if all {
 		users, err := s.store.ListUsers(r.Context())
 		if err != nil {
@@ -52,9 +65,13 @@ func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, u := range users {
-			names[u.ID] = u.Username
+			names[u.ID], owners[u.ID] = u.Username, u
 		}
 	}
+	// A share works while its owner has write access to what it shares, so
+	// the list is told by each owner's access as it is now: a link that
+	// stopped with a grant is not shown as active.
+	access := map[int64]*files.Access{id.User.ID: id.Access}
 	out := make([]shareView, 0, len(list))
 	for _, sh := range list {
 		// An API token sees the shares of what it may write to, not all of
@@ -62,7 +79,20 @@ func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
 		if id.Token != nil && id.Access.Perm(sh.Path) < files.PermWrite {
 			continue
 		}
+		a, ok := access[sh.OwnerID]
+		if !ok {
+			if u := owners[sh.OwnerID]; u != nil && !u.Disabled {
+				if a, err = files.AccessFor(r.Context(), s.store, u); err != nil {
+					httpx.InternalError(w, r, err)
+					return
+				}
+			}
+			access[sh.OwnerID] = a
+		}
 		v := viewShare(sh)
+		if v.Active && (a == nil || a.Perm(sh.Path) < files.PermWrite) {
+			v.Active, v.Ended = false, endedAccess
+		}
 		v.Owner = names[sh.OwnerID]
 		out = append(out, v)
 	}
@@ -76,9 +106,19 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	id := httpx.IdentityFrom(ctx)
-	sh, token, err := s.shares.Create(ctx, id.User, id.Access, req)
+	// Whether a link name can be had says whether someone has used it, so
+	// asking for names is limited as guessing them on the share origin is:
+	// here per account, which is harder to come by than an address.
+	if strings.TrimSpace(req.Slug) != "" && !s.nameLimiter.Allow(userKey("name", id.User.ID), time.Now()) {
+		retryAfter(w, time.Minute)
+		return
+	}
+	sh, token, err := s.shares.Create(ctx, id, req)
 	if ie, ok := errors.AsType[shares.InputError](err); ok {
 		httpx.Error(w, http.StatusBadRequest, ie.Error())
+		return
+	} else if errors.Is(err, shares.ErrTokenUpload) {
+		httpx.ErrorCode(w, http.StatusForbidden, "token_scope", "this API token is not allowed to "+capUpload)
 		return
 	} else if err != nil {
 		httpx.FileError(w, r, err)

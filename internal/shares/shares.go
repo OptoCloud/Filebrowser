@@ -14,6 +14,7 @@ import (
 
 	"filebrowser/internal/auth"
 	"filebrowser/internal/files"
+	"filebrowser/internal/httpx"
 	"filebrowser/internal/store"
 )
 
@@ -21,7 +22,12 @@ var (
 	ErrInvalid = errors.New("share not found or expired")
 	ErrLocked  = errors.New("share requires password")
 	ErrLimit   = errors.New("download limit reached")
+	// ErrTokenUpload refuses a drop link to an API token that may not upload.
+	ErrTokenUpload = errors.New("API token may not upload")
 )
+
+// capUpload is the API token capability to upload (see server/tokens.go).
+const capUpload = "upload"
 
 // MinPasswordLen is the shortest share password accepted, the same as for
 // accounts. Share links are public, so their passwords face guessing from
@@ -81,8 +87,12 @@ const (
 	maxNoteLen  = 1000
 )
 
-// Create makes a new share. The plaintext token is returned once and never stored.
-func (s *Service) Create(ctx context.Context, owner *store.User, a *files.Access, req CreateRequest) (*store.Share, string, error) {
+// Create makes a new share for id's user, within id's access. The plaintext
+// token is returned once and never stored. A share made with an API token is
+// that token's (see store.Share.TokenID), which is why Create takes the
+// identity whole: no caller can leave the token out.
+func (s *Service) Create(ctx context.Context, id *httpx.Identity, req CreateRequest) (*store.Share, string, error) {
+	owner, a := id.User, id.Access
 	p, err := files.Clean(req.Path)
 	if err != nil {
 		return nil, "", err
@@ -93,7 +103,13 @@ func (s *Service) Create(ctx context.Context, owner *store.User, a *files.Access
 	if req.Kind != "download" && req.Kind != "upload" {
 		return nil, "", InputError("kind must be download or upload")
 	}
-	// Creating any share requires write access to the shared path. The share
+	// A drop link lets anyone with it upload, so a token needs the capability
+	// to upload as well as to share: it publishes no more than it may do.
+	if req.Kind == "upload" && id.Token != nil && !slices.Contains(id.Token.Caps, capUpload) {
+		return nil, "", ErrTokenUpload
+	}
+	// Creating any share requires write access to the shared path (and
+	// ResolveStored asks for it again each time the share is used). The share
 	// stores the real (symlink-resolved) path.
 	p, err = s.Files.FS.Authorize(a, p, files.PermWrite)
 	if err != nil {
@@ -162,8 +178,19 @@ func (s *Service) Create(ctx context.Context, owner *store.User, a *files.Access
 		AllowedTypes: slices.Compact(slices.Sorted(slices.Values(req.AllowedTypes))), SingleSession: req.SingleSession,
 		Slug: req.Slug, Title: req.Title, Note: req.Note, AskName: req.AskName && req.Kind == "upload",
 	}
+	if t := id.Token; t != nil {
+		sh.TokenID = &t.ID
+		// The share ends with its token in any case (store.Share.TokenEnded);
+		// its own expiry says so from the start, to its owner and on its page.
+		if t.ExpiresAt != nil && t.ExpiresAt.Before(sh.ExpiresAt) {
+			sh.ExpiresAt = t.ExpiresAt.UTC()
+		}
+	}
+	// One answer for every name that cannot be had: in use, retired by
+	// another user, or on a link of the owner's own. It does not say that a
+	// link with the name works now.
 	if err := s.Store.CreateShare(ctx, sh); errors.Is(err, store.ErrConflict) {
-		return nil, "", InputError("that link name is already in use")
+		return nil, "", InputError("that link name is not available")
 	} else if err != nil {
 		return nil, "", err
 	}
@@ -181,7 +208,8 @@ type Resolved struct {
 	Share *store.Share
 	Owner *store.User
 	// Access is the owner's access, re-evaluated on every request so that
-	// revoking a grant also disables the owner's shares.
+	// taking away the owner's write access to the shared path also disables
+	// their shares of it.
 	Access *files.Access
 	// Root is the real path of the share root; everything served stays within it.
 	Root string
@@ -190,7 +218,8 @@ type Resolved struct {
 }
 
 // Resolve validates a token. It returns ErrInvalid for unknown, revoked or
-// expired shares and for shares whose owner lost access.
+// expired shares, for shares whose owner lost write access to what they
+// share, and for shares made with an API token that has ended.
 func (s *Service) Resolve(ctx context.Context, token string) (*Resolved, error) {
 	if len(token) < 3 || len(token) > 64 {
 		return nil, ErrInvalid
@@ -214,7 +243,7 @@ func (s *Service) Resolve(ctx context.Context, token string) (*Resolved, error) 
 // ResolveStored revalidates a stored share, including its original file identity.
 // Background jobs have the share ID rather than the browser's token.
 func (s *Service) ResolveStored(ctx context.Context, sh *store.Share) (*Resolved, error) {
-	if sh.RevokedAt != nil || time.Now().After(sh.ExpiresAt) {
+	if now := time.Now(); sh.RevokedAt != nil || sh.TokenEnded(now) || now.After(sh.ExpiresAt) {
 		return nil, ErrInvalid
 	}
 	owner, err := s.Store.UserByID(ctx, sh.OwnerID)
@@ -228,11 +257,11 @@ func (s *Service) ResolveStored(ctx context.Context, sh *store.Share) (*Resolved
 	if err != nil {
 		return nil, err
 	}
-	want := files.PermRead
-	if sh.Kind == "upload" {
-		want = files.PermWrite
-	}
-	root, err := s.Files.FS.Authorize(a, sh.Path, want)
+	// A share of either kind lasts as long as its owner could make it again:
+	// with write access to the shared path, as Create asks. An owner reduced
+	// to reading is no longer someone who may publish (nor, by that grant,
+	// someone held to a second factor), so their download links stop too.
+	root, err := s.Files.FS.Authorize(a, sh.Path, files.PermWrite)
 	if err != nil {
 		return nil, ErrInvalid
 	}
@@ -242,15 +271,46 @@ func (s *Service) ResolveStored(ctx context.Context, sh *store.Share) (*Resolved
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	switch {
-	case sh.FileID == "" && fileID != "":
-		if err := s.Store.SetShareFileID(ctx, sh.ID, fileID); err != nil {
-			return nil, err
-		}
-	case sh.FileID != fileID:
+	same, fuller := files.SameFileID(sh.FileID, fileID)
+	if !same {
 		return nil, ErrInvalid
 	}
+	if fuller {
+		if err := s.Store.SetShareFileID(ctx, sh.ID, sh.FileID, fileID); err != nil {
+			return nil, err
+		}
+	}
 	return &Resolved{Share: sh, Owner: owner, Access: a, Root: root, fs: s.Files.FS}, nil
+}
+
+// UpgradeFileIDs gives the shares whose stored file identity says less than
+// identities do now (see files.SameFileID) the fuller one, while what they
+// were made for is still at their path. Use does that too, one share at a
+// time; doing it for all of them leaves a share that nobody opens as well
+// guarded as the rest. It reports how many were updated.
+func (s *Service) UpgradeFileIDs(ctx context.Context) (int, error) {
+	list, err := s.Store.Shares(ctx, 0)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, sh := range list {
+		if now := time.Now(); sh.RevokedAt != nil || sh.TokenEnded(now) || now.After(sh.ExpiresAt) {
+			continue
+		}
+		fileID, err := s.Files.FS.FileID(sh.Path)
+		if err != nil {
+			continue // not there now: checked when it is used
+		}
+		if _, fuller := files.SameFileID(sh.FileID, fileID); !fuller {
+			continue
+		}
+		if err := s.Store.SetShareFileID(ctx, sh.ID, sh.FileID, fileID); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
 }
 
 // Sub resolves a client path relative to the share root and returns its real

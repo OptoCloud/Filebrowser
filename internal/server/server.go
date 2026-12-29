@@ -56,6 +56,8 @@ type Server struct {
 	// shareBackoff limits password guesses per share across all clients.
 	shareBackoff *auth.Backoff
 	shareLimiter *auth.RateLimiter
+	// nameLimiter bounds the link names one account can ask for.
+	nameLimiter  *auth.RateLimiter
 	dropLimiter  *auth.RateLimiter
 	tokenLimiter *auth.RateLimiter
 	// reportLimiter bounds the policy violation reports logged per client.
@@ -112,6 +114,7 @@ func New(d Deps) (*Server, error) {
 		totpBackoff:    totpFailures.new(),
 		shareBackoff:   sharePasswordFailures.new(),
 		shareLimiter:   shareLookups.limiter(),
+		nameLimiter:    shareNames.limiter(),
 		dropLimiter:    dropUploads.limiter(),
 		tokenLimiter:   badTokens.limiter(),
 		reportLimiter:  policyReports.limiter(),

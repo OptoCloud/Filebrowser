@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"filebrowser/internal/auth"
+	"filebrowser/internal/files"
 	"filebrowser/internal/httpx"
 )
 
@@ -72,7 +73,14 @@ func (s *Service) LinkURL(l Link, name string) (string, error) {
 // made for.
 func (s *Service) SameFile(l *Link, p string) bool {
 	id, err := s.Files.FS.FileID(p)
-	return err == nil && id == l.FileID
+	if err != nil {
+		return false
+	}
+	if l.FileID == "" {
+		return id == "" // a link is always made with the identity, where there is one
+	}
+	same, _ := files.SameFileID(l.FileID, id)
+	return same
 }
 
 func (s *Service) linkURL(l Link, name string) string {

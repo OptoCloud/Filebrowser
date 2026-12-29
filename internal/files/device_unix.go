@@ -18,17 +18,16 @@ func deviceID(fi fs.FileInfo) (uint64, bool) {
 	return uint64(st.Dev), true // #nosec G115 -- Dev is a device number; the cast is lossless or a no-op
 }
 
-// fileID identifies the file at p (real path) by device and inode.
-func (f *FS) fileID(p string) (string, error) {
-	fi, err := f.Stat(p)
-	if err != nil {
-		return "", err
-	}
+// statID is the part of a file's identity every Unix tells: device and inode.
+// It is not the whole of one where more can be had (see fileID): a filesystem
+// gives the inode number of a deleted file to a later one, which by these two
+// alone would pass for the file a share or a link was made for.
+func statID(fi fs.FileInfo) string {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
-		return "", nil
+		return ""
 	}
-	return fmt.Sprintf("%x:%x", st.Dev, st.Ino), nil
+	return fmt.Sprintf("%x:%x", st.Dev, st.Ino)
 }
 
 // errCrossDevice is what a rename across filesystems fails with (for tests).

@@ -17,6 +17,9 @@ func (p perMinute) limiter() *auth.RateLimiter { return auth.NewRateLimiter(p.ra
 var (
 	// Lookups of share tokens, link names and signed links.
 	shareLookups = perMinute{60, 120}
+	// Shares made with a link name, per account: each one asks whether the
+	// name is taken.
+	shareNames = perMinute{6, 12}
 	// Uploads started through drop links: a folder of small files is many
 	// in a short time.
 	dropUploads = perMinute{600, 1200}

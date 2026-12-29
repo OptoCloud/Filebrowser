@@ -55,7 +55,11 @@
     if (s.revoked_at) return 'revoked';
     if (new Date(s.expires_at).getTime() < Date.now()) return 'expired';
     if (s.max_downloads > 0 && s.download_count >= s.max_downloads) return 'used up';
-    return 'active';
+    // Made with an API token that has since been revoked or has expired.
+    if (s.ended === 'token') return 'token ended';
+    // Its owner no longer has write access to what it shares.
+    if (s.ended === 'access') return 'no access';
+    return s.active ? 'active' : 'ended';
   }
 </script>
 
@@ -100,6 +104,7 @@
               <td>
                 <a href={filesHref(s.is_dir ? s.path : parentPath(s.path))}>{s.name}</a>
                 {#if s.has_password}<span class="badge">password</span>{/if}
+                {#if s.token_id}<span class="badge">API token</span>{/if}
                 <div class="muted small">
                   /{s.path}{s.slug ? ` · link name “${s.slug}”` : ''}{s.title
                     ? ` · ${s.title}`

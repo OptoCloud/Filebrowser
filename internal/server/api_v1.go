@@ -116,7 +116,7 @@ func (s *Server) handlePostUpload(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusBadRequest, "share=1 takes one file")
 			return
 		}
-		sh, tok, err := s.shares.Create(ctx, id.User, id.Access, shares.CreateRequest{Path: out[0].Path})
+		sh, tok, err := s.shares.Create(ctx, id, shares.CreateRequest{Path: out[0].Path})
 		if err != nil {
 			httpx.FileError(w, r, err)
 			return

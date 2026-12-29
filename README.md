@@ -88,13 +88,46 @@ sessions do not count as recently logged in, unused invites whose creator is not
 an enabled admin are deleted, and the API tokens of disabled accounts are
 revoked.
 
+## Share links
+
+A share is made with write access to what it shares, and works for as long as
+its owner still has that: the owner's access is looked at on every use of the
+link, so a user who is disabled, loses the grant or is reduced from `write` to
+`read` loses their links of both kinds (download links and drop links) at that
+moment, and gets them back with the grant.
+
+A link is for the file or folder it was made for, not for whatever is at its
+path later. It stays with a file that is written to in place and comes back
+when the file is moved away and back or restored from the trash; a file
+uploaded over it, or anything else put at the path, is not served. The file is
+recognised by its volume and file ID on Windows, and on Linux by device and
+inode together with the inode's creation time and generation where the
+filesystem tells them (ext4, XFS, btrfs and ZFS do), so that a new file which
+is given the inode number of a deleted one is not mistaken for it. On
+filesystems that tell neither (NFS, some FUSE mounts) device and inode are all
+there is. Links made by an earlier version are given the fuller identity the
+first time they are used or the cleanup job runs, whichever comes first.
+
+Instead of the random token a link can carry a name of the owner's choosing
+(`/s/holiday-photos`). A name is as secret as it is hard to guess, and it stays
+with the user who used it: they can put it on a new link once the old one is
+revoked, while nobody else can take it until a year after the last link that
+carried it was due to expire, not even after that user is deleted. A name that
+cannot be had is refused in the same words whatever the reason, and an account
+can ask for 12 names in a row, then 6 a minute.
+
 ## API tokens
 
 For scripts and other software, a user makes API tokens under Settings. A token
 works in the folders chosen for it and for what it was allowed (`read`,
 `upload`, `modify`, `share`), optionally only from given addresses and until an
 expiry. It is never more than its user's own access, follows that access as it
-changes, and cannot sign in, reach the admin pages or change the account. It is
+changes, and cannot sign in, reach the admin pages or change the account. A
+token that may `share` can make download links in its folders, which show the
+files to whoever has the link (its holder too, with or without `read`); for a
+drop link it must also be allowed to `upload`. The links a token makes are the
+token's: they stop working when it is revoked or expires (and are made to
+expire no later than it does), and revoking it revokes them. A token is
 revoked when the account is taken back (see above), and it is
 sent as `Authorization: Bearer fbt_...` to the same `/api` the web UI uses
 (listing, download, zip, search, resumable tus uploads, rename, move, delete,
