@@ -174,10 +174,21 @@ func (s *Service) hlsSession(ctx context.Context, userID int64, path, variant st
 		return nil, ErrBusy
 	}
 	defer done()
-	return s.hlsPlans.do(ctx, key, func(ctx context.Context) (*hlsSession, error) {
+	// One plan per user and stream, not per stream: a plan waits for slots
+	// that are its user's (the short tasks' and, for a scan, the job slot),
+	// and a user who joined another's plan would wait in that user's queue
+	// (see byRequester). The session is the stream's all the same: whoever
+	// finishes first registers it below, and the others take that one.
+	return s.hlsPlans.do(ctx, strconv.FormatInt(userID, 10)+"|"+key, func(ctx context.Context) (*hlsSession, error) {
 		probe, err := s.Probe(ctx, path)
 		if err != nil {
 			return nil, err
+		}
+		s.hlsMu.Lock()
+		planned := s.hls[key]
+		s.hlsMu.Unlock()
+		if planned != nil {
+			return planned, nil // by another user, while this plan waited
 		}
 		var video *Stream
 		nth := 0

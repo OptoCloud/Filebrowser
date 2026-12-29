@@ -256,6 +256,9 @@ func (s *Service) jobDir() (string, func(), error) {
 // wrote it has exited by now. What it could do to the file besides writing
 // it must not come along: a moved file keeps the access list it had in the
 // job directory, with the sandbox's entry and any the process added itself.
+//
+// Two calls may publish the same cache file at the same time (see
+// byRequester): both made it from the same file under the same key.
 func publish(tmp, out string, check func(*os.File) error) error {
 	fi, err := os.Lstat(tmp)
 	if err != nil {
@@ -275,12 +278,28 @@ func publish(tmp, out string, check func(*os.File) error) error {
 			return fmt.Errorf("%w: %v", ErrConvert, err)
 		}
 	}
-	if err := os.Rename(tmp, out); err != nil {
+	if err := place(tmp, out); err != nil {
 		return err
 	}
 	if err := sandbox.ResetACL(out); err != nil {
 		_ = os.Remove(out)
 		return fmt.Errorf("publish %s: %w", filepath.Base(out), err)
 	}
+	return nil
+}
+
+// place moves tmp to the cache file out, replacing it. Where a file that is
+// open cannot be replaced (Windows, while the one already there is being
+// served), the cache file that is there stands: it has the same key, so it
+// was made from the same file.
+func place(tmp, out string) error {
+	err := os.Rename(tmp, out)
+	if err == nil || runtime.GOOS != "windows" || errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if fi, serr := os.Lstat(out); serr != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return err
+	}
+	_ = os.Remove(tmp)
 	return nil
 }

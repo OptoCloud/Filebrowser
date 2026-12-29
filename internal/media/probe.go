@@ -86,20 +86,35 @@ func (s *Service) Probe(ctx context.Context, path string) (*Probe, error) {
 	}
 	defer in.File.Close()
 	size, mtime := fi.Size(), fi.ModTime().UnixNano()
-	if raw, err := s.store.Probe(ctx, path, size, mtime); err == nil {
-		var p Probe
-		if json.Unmarshal(raw, &p) == nil {
-			return &p, nil
+	// stored is the probe kept for the file as it is now, or nil.
+	stored := func(ctx context.Context) (*Probe, error) {
+		raw, err := s.store.Probe(ctx, path, size, mtime)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil
+		} else if err != nil {
+			return nil, err
 		}
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return nil, err
+		var p Probe
+		if json.Unmarshal(raw, &p) != nil {
+			return nil, nil
+		}
+		return &p, nil
 	}
-	return s.probes.do(ctx, path+"|"+strconv.FormatInt(mtime, 10), func(ctx context.Context) (*Probe, error) {
+	if p, err := stored(ctx); p != nil || err != nil {
+		return p, err
+	}
+	key := byRequester(ctx, path+"|"+strconv.FormatInt(mtime, 10))
+	return s.probes.do(ctx, key, func(ctx context.Context) (*Probe, error) {
 		release, err := s.runner.AcquireLight(ctx)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
+		// Another requester's probe of the file may have finished while this
+		// one waited for its slot (see byRequester).
+		if p, err := stored(ctx); p != nil || err != nil {
+			return p, err
+		}
 		pctx, cancel := context.WithTimeout(ctx, s.cfg.ProbeTimeout.Duration)
 		defer cancel()
 		// ffprobe aborts when a stream's decoder is not whitelisted, so first

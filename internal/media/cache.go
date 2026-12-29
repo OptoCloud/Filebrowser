@@ -85,6 +85,16 @@ func (s *Service) openCache(name string, used bool) (*os.File, error) {
 	return f, nil
 }
 
+// inCache reports whether the cache file called name is there.
+func (s *Service) inCache(name string) bool {
+	f, err := s.openCache(name, false)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
 // removeStored deletes the cache file that a stored path names, unless it is
 // the file called keep (the same entry, written anew).
 func (s *Service) removeStored(p, kind, ext, keep string) {

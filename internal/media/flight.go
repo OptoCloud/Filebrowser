@@ -26,6 +26,21 @@ type flight[T any] struct {
 	cancel  context.CancelFunc
 }
 
+// byRequester is key for the requester of ctx alone. A shared call waits for
+// its slot as whoever started it (AcquireLight and turns count by requester),
+// so those who join it wait in the starter's queue: someone with a long queue
+// of slow tasks, and one request held open for each file that others want,
+// would keep those files from everyone who may read them. With the requester
+// in the key each waits in a queue of its own, and a call is shared only by
+// the requests of one requester.
+//
+// Two requesters may then do the same work at the same time. What is keyed
+// this way looks, once it has its slot, whether another's call has finished
+// the work meanwhile, and can be finished twice without harm.
+func byRequester(ctx context.Context, key string) string {
+	return requester(ctx) + "|" + key
+}
+
 func (g *flights[T]) do(ctx context.Context, key string, fn func(context.Context) (T, error)) (T, error) {
 	g.mu.Lock()
 	if g.m == nil {

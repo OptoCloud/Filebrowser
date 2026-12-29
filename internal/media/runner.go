@@ -89,6 +89,11 @@ func requester(ctx context.Context) string {
 	return ""
 }
 
+// Requester is who the light tasks of ctx are counted against (see
+// requester). It is for the tests of what hands requests to this package:
+// that a share link's are handed on as its owner's.
+func Requester(ctx context.Context) string { return requester(ctx) }
+
 // AcquireLight reserves a slot for a short task on behalf of ctx's requester.
 // It waits first for one of the requester's own slots, then for one of the
 // pool's, so that a requester's further tasks queue behind its own and never

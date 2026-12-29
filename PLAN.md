@@ -122,8 +122,7 @@ internet -> Cloudflare Tunnel -> Go binary (unprivileged LXC on pve01)
 - Each run on Windows has an AppContainer of its own, so one run cannot open what another was granted. A job's output loses the access list it had in the job directory when it is moved into the cache.
 - Cache files are found by their cache key and opened through an `os.Root` on `cache_dir`. A path stored in PostgreSQL (`thumbnails.thumb_path`, `media_cache.cache_path`) is never opened, and deletes only a cache file of its kind.
 - Pure-Go decoders for JPEG/PNG/GIF thumbnails; ffmpeg only for video frames and formats like HEIC.
-- Concurrency caps for media jobs, per user and globally. Short tasks (probe, thumbnails, subtitles) share four slots, of which one user holds at most two; a share link's thumbnails count against its owner.
-- Concurrency caps for media jobs, per user and globally.
+- Concurrency caps for media jobs, per user and globally. Short tasks (probe, thumbnails, subtitles) share four slots, of which one user holds at most two; a share link's thumbnails count against its owner. Each user waits in a queue of their own, also for a file someone else is already waiting for: work is shared between the requests of one user, never joined behind another user's queue.
 - Archive indexes are read from the file without extracting, a few at once in all and fewer per user; a user past their share is refused at once instead of queueing in front of others.
 
 ### Webhooks

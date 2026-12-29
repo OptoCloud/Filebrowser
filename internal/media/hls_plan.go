@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,7 +110,14 @@ func (s *Service) keyframes(ctx context.Context, userID int64, path string, inde
 		return nil, fmt.Errorf("%w: %w: no keyframes", ErrConvert, errUnplayable)
 	}
 	if b, err := json.Marshal(kf); err == nil {
-		_ = os.WriteFile(cache, b, 0o600)
+		// Different users may plan this stream at once. Publish only a
+		// complete index, even when two plans finish together.
+		if f, err := os.CreateTemp(filepath.Dir(cache), "keyframes-*.tmp"); err == nil {
+			_, writeErr := f.Write(b)
+			if closeErr := f.Close(); writeErr != nil || closeErr != nil || place(f.Name(), cache) != nil {
+				_ = os.Remove(f.Name())
+			}
+		}
 	}
 	return kf, nil
 }

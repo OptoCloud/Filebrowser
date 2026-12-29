@@ -78,12 +78,17 @@ func (s *Service) Subtitle(ctx context.Context, srcPath string, track int) (*os.
 	if err != nil {
 		return nil, err
 	}
-	_, err = s.subs.do(ctx, key, func(ctx context.Context) (string, error) {
+	_, err = s.subs.do(ctx, byRequester(ctx, key), func(ctx context.Context) (string, error) {
 		release, err := s.runner.AcquireLight(ctx)
 		if err != nil {
 			return "", err
 		}
 		defer release()
+		// Another requester's call may have made it while this one waited
+		// for its slot (see byRequester).
+		if s.inCache(name) {
+			return name, nil
+		}
 		in, _, err := s.open(srcPath)
 		if err != nil {
 			return "", err

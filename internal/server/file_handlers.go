@@ -197,12 +197,16 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, map[string]any{"results": res, "truncated": truncated})
 }
 
+// thumbnail is how serveThumb has a thumbnail made. Tests replace it to see
+// on whose account that is (media.Requester of the context it is given).
+var thumbnail = (*media.Service).Thumbnail
+
 func (s *Server) serveThumb(w http.ResponseWriter, r *http.Request, p string) {
 	if s.media == nil {
 		http.NotFound(w, r)
 		return
 	}
-	tp, err := s.media.Thumbnail(r.Context(), p)
+	tp, err := thumbnail(s.media, r.Context(), p)
 	if errors.Is(err, media.ErrNoThumbnail) {
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 		httpx.Error(w, http.StatusNotFound, "no thumbnail")
