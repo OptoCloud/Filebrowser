@@ -18,6 +18,7 @@ import (
 
 	"filebrowser/internal/auth"
 	"filebrowser/internal/store"
+	"filebrowser/internal/store/storetest"
 )
 
 // outcome is what a delivery was recorded as on its hook.
@@ -48,6 +49,11 @@ func newBench(t *testing.T, run bool) *bench {
 	b.d.record = func(_ context.Context, hookID int64, _ time.Time, status int, text string, ok bool) error {
 		b.outcomes <- outcome{hookID, status, text, ok}
 		return nil
+	}
+	// Nothing changes between a delivery being queued and being sent, unless
+	// a test says so.
+	b.d.current = func(_ context.Context, dl *delivery) (*store.Webhook, bool, error) {
+		return dl.hook, dl.private, nil
 	}
 	if b.secret, err = keys.Encrypt([]byte("secret"), []byte("webhook")); err != nil {
 		t.Fatal(err)
@@ -105,6 +111,24 @@ func (b *bench) none(wait time.Duration) {
 	case o := <-b.outcomes:
 		b.t.Fatalf("recorded %+v", o)
 	case <-time.After(wait):
+	}
+}
+
+// state is what the dispatcher holds: the deliveries waiting, the calls out,
+// and the users and hooks it remembers.
+func (b *bench) state() (queued, out, users, hooks int) {
+	b.d.mu.Lock()
+	defer b.d.mu.Unlock()
+	return b.d.queued, b.d.inFlight, len(b.d.users), len(b.d.hooks)
+}
+
+// until waits for what the dispatcher is about to do.
+func (b *bench) until(what string, ok func() bool) {
+	b.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			b.t.Fatalf("timed out waiting for %s", what)
+		}
 	}
 }
 
@@ -278,9 +302,9 @@ func TestRetryWaitsInTheQueue(t *testing.T) {
 	}
 }
 
-// A hook that keeps failing is left alone for a while: what waits for it is
-// given up, new events are dropped, and afterwards one call at a time finds
-// out whether it works again. A test ping is sent all the same.
+// A hook whose deliveries keep failing is left alone for a while: what waits
+// for it is given up, new events are dropped, and afterwards one call at a
+// time finds out whether it works again. A test ping is sent all the same.
 func TestCircuitBreaker(t *testing.T) {
 	setRetries(t, 10*time.Millisecond, 10*time.Millisecond)
 	set(t, &breakFor, 400*time.Millisecond)
@@ -294,11 +318,28 @@ func TestCircuitBreaker(t *testing.T) {
 		return 204
 	})
 	h := b.hook(1, 1, srv.URL)
+	tries := int64(1 + len(retryAfter))
 
-	// Three attempts of one delivery fail: the circuit opens.
+	// A delivery that fails all its attempts is one failure, not three: the
+	// hook is still called.
 	b.send(h)
-	if o := b.outcome(); o.ok || o.status != 500 || o.text != "the receiver answered 500" || calls.Load() != breakAfter {
+	if o := b.outcome(); o.ok || o.status != 500 || o.text != "the receiver answered 500" || calls.Load() != tries {
 		t.Fatalf("outcome %+v after %d calls", o, calls.Load())
+	}
+	// The circuit opens when breakAfter deliveries in a row have failed so.
+	for range breakAfter - 1 {
+		if !b.send(h) {
+			t.Fatal("left alone before enough deliveries had failed")
+		}
+	}
+	for range breakAfter - 1 {
+		if o := b.outcome(); o.ok || o.status != 500 {
+			t.Fatalf("outcome %+v", o)
+		}
+	}
+	sent := breakAfter * tries
+	if n := calls.Load(); n != sent {
+		t.Fatalf("%d calls for %d deliveries that failed, want %d", n, breakAfter, sent)
 	}
 	for range 5 {
 		if b.send(h) {
@@ -306,14 +347,14 @@ func TestCircuitBreaker(t *testing.T) {
 		}
 	}
 	b.none(100 * time.Millisecond)
-	if n := calls.Load(); n != breakAfter {
-		t.Fatalf("%d calls while the hook is left alone", n)
+	if n := calls.Load(); n != sent {
+		t.Fatalf("%d calls while the hook is left alone", n-sent)
 	}
 	// A ping goes through, and its failure is not tried again.
 	if !b.d.Test(h, true) {
 		t.Fatal("ping refused")
 	}
-	if o := b.outcome(); o.ok || calls.Load() != breakAfter+1 {
+	if o := b.outcome(); o.ok || calls.Load() != sent+1 {
 		t.Fatalf("ping: %+v after %d calls", o, calls.Load())
 	}
 
@@ -322,7 +363,7 @@ func TestCircuitBreaker(t *testing.T) {
 	if !b.send(h) {
 		t.Fatal("still left alone after the wait")
 	}
-	if o := b.outcome(); o.ok || calls.Load() != breakAfter+2 {
+	if o := b.outcome(); o.ok || calls.Load() != sent+2 {
 		t.Fatalf("after the wait: %+v after %d calls", o, calls.Load())
 	}
 	b.none(100 * time.Millisecond)
@@ -342,9 +383,10 @@ func TestCircuitBreaker(t *testing.T) {
 }
 
 // When the circuit opens, what waits for the hook is given up; a delivery
-// that had been tried is noted as failed, one that had not is only dropped.
+// that had been tried is noted as failed (see TestCircuitNotesWhatWasTried),
+// one that had not is only dropped.
 func TestCircuitDropsWhatWaits(t *testing.T) {
-	setRetries(t, time.Hour, time.Hour)
+	setRetries(t) // every failure is for good
 	b := newBench(t, true)
 	srv, calls := receiver(t, func(int) int { return 500 })
 	h := b.hook(1, 1, srv.URL)
@@ -368,6 +410,180 @@ func TestCircuitDropsWhatWaits(t *testing.T) {
 	// Each delivery that was tried is noted once, and no other.
 	if noted := breakAfter + len(b.outcomes); noted != n {
 		t.Fatalf("%d outcomes noted for %d calls", noted, n)
+	}
+}
+
+// The deliveries that wait to be tried again when the circuit opens have
+// failed: each is noted on the hook, once.
+func TestCircuitNotesWhatWasTried(t *testing.T) {
+	setRetries(t, time.Hour)
+	b := newBench(t, true)
+	srv, calls := receiver(t, func(int) int { return 500 })
+	h := b.hook(1, 1, srv.URL)
+	const waiting = 5
+	for range waiting {
+		b.send(h)
+	}
+	// Each has failed once and waits for its second attempt. That is no
+	// failure of the hook's yet.
+	b.until("the first attempts", func() bool {
+		queued, out, _, _ := b.state()
+		return calls.Load() == waiting && queued == waiting && out == 0
+	})
+	b.none(50 * time.Millisecond)
+	b.d.mu.Lock()
+	e := b.d.hooks[1]
+	b.d.mu.Unlock()
+	if e != nil {
+		t.Fatalf("%d failures held against the hook for attempts that are tried again", e.strikes)
+	}
+	// Pings are not tried again: breakAfter of them open the circuit.
+	for range breakAfter {
+		if !b.d.Test(h, true) {
+			t.Fatal("ping refused")
+		}
+	}
+	for i := range breakAfter + waiting {
+		if o := b.outcome(); o.ok || o.status != 500 || o.text != "the receiver answered 500" {
+			t.Fatalf("outcome %d: %+v", i, o)
+		}
+	}
+	b.none(100 * time.Millisecond)
+	if queued, out, users, _ := b.state(); calls.Load() != waiting+breakAfter || queued != 0 || out != 0 || users != 0 {
+		t.Fatalf("%d calls, %d still queued, %d out", calls.Load(), queued, out)
+	}
+}
+
+// A receiver that is away for a moment fails a burst of events all at once.
+// That is what the retries are for: every event arrives, also one that came
+// during the outage, and the hook is not left alone for it.
+func TestBurstDuringAShortOutage(t *testing.T) {
+	setRetries(t, 300*time.Millisecond, 300*time.Millisecond)
+	b := newBench(t, true)
+	var down atomic.Bool
+	down.Store(true)
+	srv, calls := receiver(t, func(int) int {
+		if down.Load() {
+			return 503
+		}
+		return 200
+	})
+	h := b.hook(1, 1, srv.URL)
+	const burst = 3 * breakAfter
+	for range burst {
+		if !b.send(h) {
+			t.Fatal("no room for the burst")
+		}
+	}
+	b.until("the burst's first attempts", func() bool {
+		queued, out, _, _ := b.state()
+		return calls.Load() >= burst && queued == burst && out == 0
+	})
+	b.d.mu.Lock()
+	e := b.d.hooks[1]
+	b.d.mu.Unlock()
+	if e != nil {
+		t.Fatalf("%d failures held against the hook after one failed burst", e.strikes)
+	}
+	if !b.send(h) {
+		t.Fatal("an event during the outage was dropped")
+	}
+	down.Store(false)
+	for i := range burst + 1 {
+		if o := b.outcome(); !o.ok || o.status != 200 {
+			t.Fatalf("delivery %d: %+v", i, o)
+		}
+	}
+	b.none(100 * time.Millisecond)
+	if n := calls.Load(); n < 2*burst+1 {
+		t.Fatalf("%d calls for %d events that each failed once", n, burst)
+	}
+	if !b.send(h) {
+		t.Fatal("an event after the outage was dropped")
+	}
+	if o := b.outcome(); !o.ok {
+		t.Fatalf("after the outage: %+v", o)
+	}
+	if queued, out, users, hooks := b.state(); queued != 0 || users != 0 || hooks != 0 {
+		t.Fatalf("left behind: %d queued, %d out, %d users, %d hooks", queued, out, users, hooks)
+	}
+}
+
+// A delivery that is tried again keeps its place ahead of what has not been
+// tried, and waits there until it is due.
+func TestRetryKeepsItsPlace(t *testing.T) {
+	b := newBench(t, false)
+	h := b.hook(1, 1, "https://example.com/")
+	for range 4 {
+		b.send(h)
+	}
+	now := time.Now()
+	pick := func(at time.Time) *delivery {
+		t.Helper()
+		b.d.mu.Lock()
+		defer b.d.mu.Unlock()
+		dl := b.d.pick(at)
+		if dl == nil {
+			t.Fatal("nothing to send")
+		}
+		dl.attempts++
+		return dl
+	}
+	first, second := pick(now), pick(now)
+	for _, dl := range []*delivery{second, first} {
+		if again, dropped := b.d.settle(dl, failed, now); !again || len(dropped) != 0 {
+			t.Fatalf("a first failure: again = %v, %d dropped", again, len(dropped))
+		}
+	}
+	b.d.mu.Lock()
+	queue := b.d.users[1].queue
+	inOrder := len(queue) == 4 && queue[0] == second && queue[1] == first && queue[2].attempts == 0 && queue[3].attempts == 0
+	e := b.d.hooks[1]
+	b.d.mu.Unlock()
+	if !inOrder || e != nil {
+		t.Fatalf("queue of %d not in order, or failures held against the hook", len(queue))
+	}
+	// Not due yet: what has not been tried goes first.
+	if dl := pick(now); dl.attempts != 1 {
+		t.Fatal("a delivery was tried again before its time")
+	}
+	// Due: before the last one that has not been tried.
+	due := now.Add(retryAfter[0])
+	if dl := pick(due); dl != second {
+		t.Fatal("a delivery that is due again waits behind what has not been tried")
+	}
+}
+
+// A receiver that is down is found out in the time a delivery is tried for,
+// however much waits for it: the hook's calls are not kept busy until all
+// that waits has been tried once.
+func TestDeadReceiverBehindALongQueue(t *testing.T) {
+	setRetries(t, 20*time.Millisecond, 20*time.Millisecond)
+	b := newBench(t, true)
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(10 * time.Millisecond)
+		w.WriteHeader(502)
+	}))
+	defer srv.Close()
+	h := b.hook(1, 1, srv.URL)
+	const waiting = 200
+	for range waiting {
+		b.send(h)
+	}
+	b.until("the hook to be left alone", func() bool {
+		b.d.mu.Lock()
+		defer b.d.mu.Unlock()
+		e := b.d.hooks[1]
+		return e != nil && e.strikes >= breakAfter && b.d.queued == 0 && b.d.inFlight == 0
+	})
+	// Far fewer calls than one for each delivery.
+	if n := calls.Load(); n >= waiting/2 {
+		t.Fatalf("%d calls to a dead receiver before it was left alone", n)
+	}
+	if b.send(h) {
+		t.Fatal("an event was queued for a hook that is left alone")
 	}
 }
 
@@ -412,6 +628,283 @@ func TestForgetDeletedHook(t *testing.T) {
 	if n := calls.Load(); n != maxInFlightPerHook || len(b.d.users) != 0 || len(b.d.hooks) != 0 || len(b.d.order) != 0 {
 		t.Fatalf("%d calls; left behind: %d users, %d hooks", n, len(b.d.users), len(b.d.hooks))
 	}
+}
+
+// A user's deliveries are all given up at once (the user was disabled or
+// deleted, or their hooks were disabled in a recovery): nothing that waits is
+// sent, calls that are out are not tried again, and nobody else's are touched.
+func TestForgetUser(t *testing.T) {
+	setRetries(t, 50*time.Millisecond, 50*time.Millisecond)
+	b := newBench(t, true)
+	var mine, theirs atomic.Int64
+	arrived, answer := make(chan struct{}, 100), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-answer
+		if r.URL.Path == "/theirs" {
+			theirs.Add(1)
+			return
+		}
+		mine.Add(1)
+		w.WriteHeader(503)
+	}))
+	defer srv.Close()
+	for range 10 {
+		b.send(b.hook(1, 1, srv.URL+"/mine"))
+		b.send(b.hook(2, 1, srv.URL+"/mine"))
+	}
+	const others = 3
+	for range others {
+		b.send(b.hook(3, 2, srv.URL+"/theirs"))
+	}
+	out := maxInFlightPerUser + maxInFlightPerHook
+	for range out {
+		<-arrived
+	}
+	b.d.ForgetUser(1)
+	if queued, _, _, _ := b.state(); queued != others-maxInFlightPerHook {
+		t.Fatalf("%d deliveries wait after a user's were given up, want the other user's %d", queued, others-maxInFlightPerHook)
+	}
+	b.d.ForgetUser(4) // nobody the dispatcher knows
+	close(answer)
+	failed, ok := 0, 0
+	for range maxInFlightPerUser + others {
+		switch o := b.outcome(); {
+		case o.hook == 3 && o.ok:
+			ok++
+		case o.hook != 3 && !o.ok && o.status == 503:
+			failed++
+		default:
+			t.Fatalf("outcome %+v", o)
+		}
+	}
+	b.none(300 * time.Millisecond)
+	if failed != maxInFlightPerUser || ok != others || mine.Load() != maxInFlightPerUser || theirs.Load() != others {
+		t.Fatalf("%d of the user's calls ended (%d made), %d of the other's (%d made)", failed, mine.Load(), ok, theirs.Load())
+	}
+	if queued, out, users, hooks := b.state(); queued != 0 || out != 0 || users != 0 || hooks != 0 {
+		t.Fatalf("left behind: %d queued, %d out, %d users, %d hooks", queued, out, users, hooks)
+	}
+}
+
+// A delivery waits in memory, and its hook may be disabled or deleted
+// meanwhile without the dispatcher being told (the command line is another
+// process). It is looked up before every call: what waits for a hook that is
+// not to be called any more is not sent, and nothing is noted on the hook.
+func TestHookDisabledWhileDeliveriesWait(t *testing.T) {
+	setRetries(t, 50*time.Millisecond, 50*time.Millisecond)
+	b := newBench(t, true)
+	var calls, others atomic.Int64
+	arrived, answer := make(chan struct{}, 100), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/other" {
+			others.Add(1)
+			return
+		}
+		calls.Add(1)
+		arrived <- struct{}{}
+		<-answer
+		w.WriteHeader(503)
+	}))
+	defer srv.Close()
+	var disabled atomic.Bool
+	b.d.current = func(_ context.Context, dl *delivery) (*store.Webhook, bool, error) {
+		if dl.hook.ID == 1 && disabled.Load() {
+			return nil, false, store.ErrNotFound
+		}
+		return dl.hook, dl.private, nil
+	}
+	h, other := b.hook(1, 1, srv.URL), b.hook(2, 1, srv.URL+"/other")
+	for range 10 {
+		b.send(h)
+	}
+	for range maxInFlightPerHook {
+		<-arrived
+	}
+	disabled.Store(true)
+	close(answer)
+	// The calls that were out end as they would have, and no other is
+	// made. One that failed before the hook was found disabled waits to be
+	// tried again, and is given up when it is asked about then; one that
+	// failed after is noted.
+	b.until("what waits to be given up", func() bool {
+		queued, out, users, hooks := b.state()
+		return queued == 0 && out == 0 && users == 0 && hooks == 0
+	})
+	time.Sleep(300 * time.Millisecond)
+	if n := calls.Load(); n != maxInFlightPerHook {
+		t.Fatalf("%d calls, want the %d that were out", n, maxInFlightPerHook)
+	}
+	if n := len(b.outcomes); n > maxInFlightPerHook {
+		t.Fatalf("%d outcomes noted for %d calls", n, maxInFlightPerHook)
+	}
+	for range len(b.outcomes) {
+		if o := b.outcome(); o.hook != 1 || o.ok || o.status != 503 {
+			t.Fatalf("outcome %+v", o)
+		}
+	}
+	// A ping that was asked for just before goes the same way; the user's
+	// other hooks are called as before.
+	if !b.d.Test(h, true) || !b.send(other) {
+		t.Fatal("no room")
+	}
+	if o := b.outcome(); o.hook != 2 || !o.ok {
+		t.Fatalf("outcome %+v", o)
+	}
+	b.none(100 * time.Millisecond)
+	if n := calls.Load(); n != maxInFlightPerHook || others.Load() != 1 {
+		t.Fatalf("%d calls to a disabled hook after it was disabled, %d to the user's other hook", n-maxInFlightPerHook, others.Load())
+	}
+}
+
+// When the hook cannot be looked up (the database is away) nothing is sent,
+// and the delivery is asked about again like a call that failed. That is not
+// the receiver's failure: nothing is noted and the hook is not left alone.
+func TestLookupFailureIsAskedAgain(t *testing.T) {
+	setRetries(t, 20*time.Millisecond, 20*time.Millisecond)
+	b := newBench(t, true)
+	srv, calls := receiver(t, func(int) int { return 200 })
+	var asked, away atomic.Int64
+	b.d.current = func(_ context.Context, dl *delivery) (*store.Webhook, bool, error) {
+		if asked.Add(1) <= away.Load() {
+			return nil, false, errors.New("connection refused")
+		}
+		return dl.hook, dl.private, nil
+	}
+	h := b.hook(1, 1, srv.URL)
+	// Away for the first two askings: delivered at the third.
+	away.Store(2)
+	b.send(h)
+	if o := b.outcome(); !o.ok || calls.Load() != 1 || asked.Load() != 3 {
+		t.Fatalf("outcome %+v after %d calls and %d askings", o, calls.Load(), asked.Load())
+	}
+	// Away for good: given up after as many askings as a call has attempts.
+	away.Store(1 << 30)
+	for range 2 * breakAfter {
+		b.send(h)
+	}
+	want := int64(3 + 2*breakAfter*(1+len(retryAfter)))
+	b.until("the deliveries to be given up", func() bool {
+		queued, out, users, _ := b.state()
+		return asked.Load() == want && queued == 0 && out == 0 && users == 0
+	})
+	b.none(100 * time.Millisecond)
+	if _, _, _, hooks := b.state(); calls.Load() != 1 || hooks != 0 {
+		t.Fatalf("%d calls, %d hooks with failures remembered", calls.Load(), hooks)
+	}
+	away.Store(0)
+	if !b.send(h) {
+		t.Fatal("the hook is left alone for lookups that failed")
+	}
+	if o := b.outcome(); !o.ok {
+		t.Fatalf("after the database is back: %+v", o)
+	}
+}
+
+// A delivery is sent for the hook and the user as they are when it is sent:
+// one that was queued for an administrator who has been demoted since does
+// not reach a private address.
+func TestDeliveryFollowsWhatTheHookIsNow(t *testing.T) {
+	setRetries(t)
+	b := newBench(t, true)
+	old, oldCalls := receiver(t, func(int) int { return 200 })
+	now, nowCalls := receiver(t, func(int) int { return 200 })
+	var admin atomic.Bool
+	b.d.current = func(_ context.Context, dl *delivery) (*store.Webhook, bool, error) {
+		return b.hook(dl.hook.ID, dl.hook.UserID, now.URL), admin.Load(), nil
+	}
+	b.send(b.hook(1, 1, old.URL)) // queued as an administrator's
+	if o := b.outcome(); o.ok || o.text != FailAddress {
+		t.Fatalf("a private address for a user who was an administrator: %+v", o)
+	}
+	admin.Store(true)
+	b.send(b.hook(1, 1, old.URL))
+	if o := b.outcome(); !o.ok || oldCalls.Load() != 0 || nowCalls.Load() != 1 {
+		t.Fatalf("outcome %+v; %d calls to the address queued with, %d to the hook's", o, oldCalls.Load(), nowCalls.Load())
+	}
+}
+
+// lookup against the database: a hook is called while it and its user stand.
+func TestLookup(t *testing.T) {
+	st := storetest.New(t)
+	ctx := context.Background()
+	b := newBench(t, false)
+	d := New(st, b.d.Keys)
+	admin, err := st.CreateUser(ctx, "ann", "", "admin", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := st.CreateUser(ctx, "bob", "", "user", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook := func(u *store.User) *store.Webhook {
+		t.Helper()
+		h := &store.Webhook{UserID: u.ID, Name: "n", URL: "https://example.com/", Secret: b.secret, Events: []string{FileUploaded}}
+		if err := st.CreateWebhook(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	now := func(h *store.Webhook) (*store.Webhook, bool, error) {
+		return d.current(ctx, &delivery{hook: h})
+	}
+	standing := func(h *store.Webhook, wantAdmin bool) {
+		t.Helper()
+		got, isAdmin, err := now(h)
+		if err != nil || got.ID != h.ID || got.URL != h.URL || isAdmin != wantAdmin {
+			t.Fatalf("lookup = %+v, %v, %v", got, isAdmin, err)
+		}
+	}
+	ended := func(what string, h *store.Webhook) {
+		t.Helper()
+		if _, _, err := now(h); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("%s: lookup = %v", what, err)
+		}
+	}
+	hers, his, his2 := hook(admin), hook(user), hook(user)
+	standing(hers, true)
+	standing(his, false)
+	ended("another user's hook", &store.Webhook{ID: his.ID, UserID: admin.ID})
+
+	// Disabled for failing: that hook alone.
+	if err := st.RecordWebhook(ctx, his2.ID, time.Now(), 500, "x", false, 1); err != nil {
+		t.Fatal(err)
+	}
+	ended("a hook disabled for failing", his2)
+	standing(his, false)
+	// Disabled in a recovery of the account, as `user reset-totp
+	// -disable-webhooks` does from another process.
+	if _, err := st.Recover(ctx, user.ID, store.Recovery{Revoke: store.Revoke{Webhooks: true}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ended("a hook disabled in a recovery", his)
+	standing(hers, true)
+	// The user is disabled, and enabled again.
+	off, on := true, false
+	if err := st.UpdateUser(ctx, admin.ID, store.UserUpdate{Disabled: &off}); err != nil {
+		t.Fatal(err)
+	}
+	ended("the hook of a disabled user", hers)
+	if err := st.UpdateUser(ctx, admin.ID, store.UserUpdate{Disabled: &on}); err != nil {
+		t.Fatal(err)
+	}
+	standing(hers, true)
+	// Demoted: still called, but no longer as an administrator's.
+	role := "user"
+	if err := st.UpdateUser(ctx, admin.ID, store.UserUpdate{Role: &role}); err != nil {
+		t.Fatal(err)
+	}
+	standing(hers, false)
+	// Deleted, and deleted with its user.
+	if err := st.DeleteWebhook(ctx, admin.ID, hers.ID); err != nil {
+		t.Fatal(err)
+	}
+	ended("a deleted hook", hers)
+	if _, err := st.DeleteUser(ctx, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	ended("the hook of a deleted user", his)
 }
 
 // An answer that comes later than a receiver may take is a failure, and is

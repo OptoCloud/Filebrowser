@@ -58,8 +58,8 @@ const (
 	// dropped: a user whose receivers do not keep up loses their own events.
 	maxQueued        = 4000
 	maxQueuedPerUser = 500
-	// breakAfter failed attempts in a row stop the calls to a hook for a
-	// while (see endpoint).
+	// breakAfter deliveries in a row that failed for good stop the calls to a
+	// hook for a while (see endpoint).
 	breakAfter = 3
 )
 
@@ -74,9 +74,9 @@ var (
 	slowAfter = 5 * time.Second
 	// retryAfter are the waits before the second and third attempt.
 	retryAfter = []time.Duration{5 * time.Second, 30 * time.Second}
-	// breakFor is how long a hook is left alone when it has failed
-	// breakAfter times in a row; the time doubles with every failure after
-	// that, up to breakMax.
+	// breakFor is how long a hook is left alone when breakAfter deliveries
+	// to it in a row have failed for good; the time doubles with every
+	// failure after that, up to breakMax.
 	breakFor = 30 * time.Second
 	breakMax = 15 * time.Minute
 	// forgetAfter this long without a call, a hook's failures are forgotten.
@@ -146,15 +146,25 @@ type userQueue struct {
 }
 
 // endpoint is how a hook has been doing lately: a circuit breaker. After
-// breakAfter failed attempts in a row the hook is left alone until
-// openUntil; events for it are dropped meanwhile. Then one call is let
+// breakAfter deliveries in a row have failed for good the hook is left alone
+// until openUntil; events for it are dropped meanwhile. Then one call is let
 // through at a time, and a success closes the circuit again.
+//
+// What counts is a delivery that is given up, not an attempt that failed and
+// is tried again: a receiver that is away for a moment fails every event of
+// a burst at once, and those are the events its retries are for. A receiver
+// has to stay away for as long as a delivery is tried (the sum of retryAfter)
+// before its hook is left alone. An answer that came too late, a test and the
+// one call let through after the wait are not tried again, so each counts.
 type endpoint struct {
+	// user is the hook's owner.
+	user      int64
 	inFlight  int
 	strikes   int
 	openUntil time.Time
 	last      time.Time // the last attempt's end
-	// gone marks a hook that was deleted while a call to it was out.
+	// gone marks a hook that was deleted or disabled, or whose user's
+	// deliveries were given up (see ForgetUser), while a call to it was out.
 	gone bool
 }
 
@@ -182,6 +192,10 @@ type Dispatcher struct {
 	public, private *http.Client
 	// record notes a delivery's outcome on its hook.
 	record func(ctx context.Context, hookID int64, at time.Time, status int, errText string, ok bool) error
+	// current is the hook of a delivery as it is now, and whether its user
+	// is an administrator; store.ErrNotFound when it is not to be called any
+	// more (see lookup).
+	current func(ctx context.Context, dl *delivery) (h *store.Webhook, admin bool, err error)
 
 	mu    sync.Mutex
 	users map[int64]*userQueue
@@ -201,7 +215,30 @@ func New(st *store.Store, keys *auth.Keys) *Dispatcher {
 	d.record = func(ctx context.Context, hookID int64, at time.Time, status int, errText string, ok bool) error {
 		return st.RecordWebhook(ctx, hookID, at, status, errText, ok, maxFailures)
 	}
+	d.current = func(ctx context.Context, dl *delivery) (*store.Webhook, bool, error) {
+		return d.lookup(ctx, dl.hook.UserID, dl.hook.ID)
+	}
 	return d
+}
+
+// lookup reads a hook and its user again, for a delivery that is about to be
+// sent. A delivery waits in memory, and what it waits for may end meanwhile
+// without the dispatcher being told: `filebrowser user reset-totp
+// -disable-webhooks` and `user disable` are other processes. A hook that was
+// deleted or disabled, or whose user was, is store.ErrNotFound.
+func (d *Dispatcher) lookup(ctx context.Context, userID, hookID int64) (*store.Webhook, bool, error) {
+	h, err := d.Store.Webhook(ctx, userID, hookID)
+	if err != nil {
+		return nil, false, err
+	}
+	user, err := d.Store.UserByID(ctx, userID)
+	if err != nil {
+		return nil, false, err
+	}
+	if h.Disabled || user.Disabled {
+		return nil, false, store.ErrNotFound
+	}
+	return h, user.IsAdmin(), nil
 }
 
 func newClient(private bool) *http.Client {
@@ -389,7 +426,7 @@ func (d *Dispatcher) pick(now time.Time) *delivery {
 			}
 			e := d.hooks[dl.hook.ID]
 			if e == nil {
-				e = &endpoint{}
+				e = &endpoint{user: uid}
 				d.hooks[dl.hook.ID] = e
 			} else if !e.admits(dl, now) {
 				continue
@@ -469,8 +506,8 @@ func (d *Dispatcher) enqueue(h *store.Webhook, admin, probe bool, event, path st
 	return true
 }
 
-// Forget gives up what waits for a hook that was deleted, so that it is not
-// called once it is gone. A call that is out ends as it would have.
+// Forget gives up what waits for a hook that was deleted or disabled, so that
+// it is not called once it is gone. A call that is out ends as it would have.
 func (d *Dispatcher) Forget(userID, hookID int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -485,6 +522,32 @@ func (d *Dispatcher) Forget(userID, hookID int64) {
 		e.gone = true
 		if e.inFlight == 0 {
 			delete(d.hooks, hookID)
+		}
+	}
+}
+
+// ForgetUser gives up what waits for every hook of a user: one who was
+// disabled or deleted, or whose hooks were all disabled to take the account
+// back from whoever set them up. Calls that are out end as they would have,
+// and are not tried again.
+//
+// Nothing is sent to such a hook without this either (see lookup); this
+// empties the queue at once instead of delivery by delivery.
+func (d *Dispatcher) ForgetUser(userID int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if u := d.users[userID]; u != nil {
+		d.queued -= len(u.queue)
+		u.queue = nil
+		d.leave(userID, u)
+	}
+	for id, e := range d.hooks {
+		if e.user != userID {
+			continue
+		}
+		e.gone = true
+		if e.inFlight == 0 {
+			delete(d.hooks, id)
 		}
 	}
 }
@@ -506,6 +569,7 @@ const (
 	failed             // and tried again, if it has not been too often
 	failedFinal        // and not tried again
 	unsent             // not sent, or not to its end, for nothing the receiver did
+	unasked            // not sent: whether the hook still stands could not be found out
 )
 
 // attempt makes one call for dl, which pick took from the queue, and
@@ -513,6 +577,35 @@ const (
 func (d *Dispatcher) attempt(ctx context.Context, dl *delivery) {
 	defer d.nudge()
 	dl.attempts++
+	// The delivery was queued for the hook as it was then. It is sent to the
+	// hook as it is now, or not at all. Asking takes one of the calls that
+	// may be out, so it has a call's time.
+	asking, cancel := context.WithTimeout(ctx, timeout)
+	h, admin, err := d.current(asking, dl)
+	cancel()
+	switch {
+	case ctx.Err() != nil:
+		// The server is stopping.
+		d.settle(dl, unsent, time.Now())
+		return
+	case errors.Is(err, store.ErrNotFound):
+		// Nothing the hook has to answer for, and nothing to note on it.
+		// What else waits for it goes the same way.
+		slog.Info("webhook gone or disabled, deliveries given up", "webhook", dl.hook.ID, "user", dl.hook.UserID)
+		d.settle(dl, unsent, time.Now())
+		d.Forget(dl.hook.UserID, dl.hook.ID)
+		return
+	case err != nil:
+		// Not known, so not sent; asked again like a call that failed, but
+		// the hook did nothing wrong.
+		// Once requeued, the next attempt owns dl.
+		hook, attempt := dl.hook, dl.attempts
+		again, _ := d.settle(dl, unasked, time.Now())
+		slog.Error("webhook lookup", "webhook", hook.ID, "user", hook.UserID, "event", dl.event,
+			"attempt", attempt, "again", again, "err", err)
+		return
+	}
+	dl.hook, dl.private = h, admin
 	secret, err := d.Keys.Decrypt(dl.hook.Secret, []byte("webhook"))
 	if err != nil {
 		slog.Error("webhook secret", "webhook", dl.hook.ID, "err", err)
@@ -544,17 +637,18 @@ func (d *Dispatcher) attempt(ctx context.Context, dl *delivery) {
 	d.note(ctx, dl, now)
 	for _, q := range dropped {
 		// One that was never sent has no outcome to note.
-		if q.attempts > 0 {
+		if q.failure != "" {
 			d.note(ctx, q, now)
 		}
 	}
 }
 
 // settle takes the end of dl's attempt into account: the call is no longer
-// out, the hook has succeeded or failed once more, and dl, if it failed and
-// may be tried again, is back in the queue, which again reports. When the
-// failure makes the hook one to leave alone, what waits for the hook is
-// given up and returned as dropped.
+// out, and dl, if it failed and may be tried again, is back in the queue,
+// which again reports. A delivery that succeeded, or failed for good, is
+// counted for or against its hook (see endpoint). When that makes the hook
+// one to leave alone, what waits for the hook is given up and returned as
+// dropped.
 func (d *Dispatcher) settle(dl *delivery, res result, now time.Time) (again bool, dropped []*delivery) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -564,10 +658,27 @@ func (d *Dispatcher) settle(dl *delivery, res result, now time.Time) (again bool
 	e.inFlight--
 	d.inFlight--
 	e.last = now
-	switch res {
-	case delivered:
+	// A hook that is being left alone gets one call at a time to find out
+	// whether it works again, and that call is not repeated.
+	retry := (res == failed && e.strikes < breakAfter || res == unasked) &&
+		!dl.probe && !e.gone && dl.attempts <= len(retryAfter)
+	switch {
+	case res == delivered:
 		e.strikes, e.openUntil = 0, time.Time{}
-	case failed, failedFinal:
+	case retry:
+		dl.notBefore = now.Add(retryAfter[dl.attempts-1])
+		// Ahead of what has not been tried: a delivery keeps its place when
+		// it is tried again. Behind a long queue for a receiver that is down
+		// it would otherwise not come to its last attempt, and the hook not
+		// be found to be failing, until all of the queue had been tried once.
+		at := 0
+		for at < len(u.queue) && u.queue[at].attempts > 0 {
+			at++
+		}
+		u.queue = slices.Insert(u.queue, at, dl)
+		d.queued++
+		again = true
+	case res == failed, res == failedFinal:
 		e.strikes++
 		if e.strikes >= breakAfter {
 			wait := breakFor << min(e.strikes-breakAfter, 16)
@@ -585,11 +696,6 @@ func (d *Dispatcher) settle(dl *delivery, res result, now time.Time) (again bool
 			d.queued -= len(dropped)
 			slog.Warn("webhook keeps failing, left alone for a while", "webhook", hid, "user", uid,
 				"failures", e.strikes, "for", wait.String(), "dropped", len(dropped))
-		} else if res == failed && !dl.probe && !e.gone && dl.attempts <= len(retryAfter) {
-			dl.notBefore = now.Add(retryAfter[dl.attempts-1])
-			u.queue = append(u.queue, dl)
-			d.queued++
-			again = true
 		}
 	}
 	if e.inFlight == 0 && (e.strikes == 0 || e.gone) {

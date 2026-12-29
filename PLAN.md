@@ -129,7 +129,8 @@ internet -> Cloudflare Tunnel -> Go binary (unprivileged LXC on pve01)
 ### Webhooks
 
 - Signed (HMAC-SHA256 with timestamp), https and public addresses only except for administrators, checked on the address connected to; redirects are not followed.
-- Deliveries are queued and sent per user, with bounded calls in flight per user and per hook, a deadline per attempt, retries that wait in the queue, and a circuit breaker per hook: a slow or dead receiver delays only its owner.
+- Deliveries are queued and sent per user, with bounded calls in flight per user and per hook, a deadline per attempt, retries that wait in the queue, and a circuit breaker per hook: a slow or dead receiver delays only its owner. Only final failures count toward the three consecutive failures that open the breaker. A burst of first attempts can still be retried.
+- A queued delivery is sent only if its hook and its owner still stand when its turn comes: both are read again before every call, so a hook that was deleted or disabled, or whose owner was (also from the command line, which is another process), gets nothing that was still waiting.
 - A hook's owner is shown the kind of failure only; the error, which names what the server resolved and connected to, goes to the server log and to administrators' own hooks.
 
 ### Audit and assurance

@@ -8,6 +8,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,6 +125,86 @@ func TestWebhooks(t *testing.T) {
 	case c := <-calls:
 		t.Fatalf("a deleted webhook was called: %s", c.body)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// A recovery that disables an account's webhooks cuts off what an intruder
+// set up: the events that still wait for such a hook are not sent to it
+// either. That holds for the administrator's reset, which tells the
+// dispatcher, and for the command line's, which is another process and
+// cannot: a delivery is sent only if its hook still stands when its turn
+// comes.
+func TestWebhookDisabledInARecoveryIsNotCalled(t *testing.T) {
+	for name, reset := range map[string]func(t *testing.T, h *harness, admin, target *store.User){
+		"the administrator's reset": func(t *testing.T, h *harness, admin, target *store.User) {
+			a := h.sessionBy(admin, time.Minute, "password")
+			rev := revoked(t, a.do("POST", "/api/admin/users/"+itoa(target.ID)+"/reset-totp", map[string]bool{"disable_webhooks": true}))
+			if rev["webhooks"] != float64(1) {
+				t.Fatalf("revoked = %v", rev)
+			}
+		},
+		"the command line's reset": func(t *testing.T, h *harness, _, target *store.User) {
+			rv := store.RevokeAccess
+			rv.SecondFactors, rv.OIDC, rv.Webhooks = true, true, true
+			if _, err := h.store.Recover(context.Background(), target.ID, store.Recovery{Revoke: rv}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"the account disabled": func(t *testing.T, h *harness, _, target *store.User) {
+			off := true
+			rec := store.Recovery{Update: &store.UserUpdate{Disabled: &off}, Revoke: store.RevokeAccess}
+			if _, err := h.store.Recover(context.Background(), target.ID, rec, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h.srv.hooks.Run(ctx)
+			var calls atomic.Int64
+			arrived, answer := make(chan struct{}, 100), make(chan struct{})
+			recv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				arrived <- struct{}{}
+				<-answer
+			}))
+			defer recv.Close()
+			release := sync.OnceFunc(func() { close(answer) })
+			defer release()
+			admin := h.user("root", "admin")
+			// An administrator's, so that the hook may call the test's receiver.
+			target := h.user("mia", "admin")
+			os.MkdirAll(filepath.Join(h.root, "in"), 0o755)
+			m := h.session(target, time.Minute)
+			expect(t, m.do("POST", "/api/me/webhooks", map[string]any{"name": "theirs", "url": recv.URL, "events": []string{webhooks.FileUploaded}}), 200)
+			const events = 8
+			for i := range events {
+				rec, _ := m.tusUpload("/api/uploads/", "in", "f"+strconv.Itoa(i)+".txt", "x")
+				expect(t, rec, 204)
+			}
+			// Two calls are out to one hook at a time; the rest wait.
+			const out = 2
+			for range out {
+				select {
+				case <-arrived:
+				case <-time.After(5 * time.Second):
+					t.Fatal("no webhook call")
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+			if n := calls.Load(); n != out {
+				t.Fatalf("%d calls out to one hook, want %d", n, out)
+			}
+
+			reset(t, h, admin, target)
+			release()
+			time.Sleep(500 * time.Millisecond)
+			if n := calls.Load(); n != out {
+				t.Errorf("%d of the %d events that waited were sent after the recovery", n-out, events-out)
+			}
+		})
 	}
 }
 
