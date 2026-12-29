@@ -250,6 +250,104 @@ func TestUserOIDCCommands(t *testing.T) {
 	}
 }
 
+// The links made with an API token end with the tokens a reset revokes, and
+// the output says so instead of counting them as left in place.
+func TestUserResetSaysTokenLinks(t *testing.T) {
+	st := storetest.New(t)
+	ctx := context.Background()
+	u := compromised(t, st, "eve") // with a share link made in a session
+	tok := &store.APIToken{UserID: u.ID, Name: "sharer", TokenHash: []byte("token-2"), Hint: "fbt_yyyy", Paths: []string{""}, Caps: []string{"share"}}
+	if err := st.CreateAPIToken(ctx, tok); err != nil {
+		t.Fatal(err)
+	}
+	for _, slug := range []string{"press-kit", ""} {
+		if err := st.CreateShare(ctx, &store.Share{TokenHash: []byte("token-share-" + slug), OwnerID: u.ID, Path: "docs", IsDir: true,
+			Kind: "download", ExpiresAt: time.Now().Add(time.Hour), Slug: slug, TokenID: &tok.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := run(t, st, "a brand new password\n", "reset-password", "eve", "-password-stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"2 API tokens,", "2 share links made with an API token", "still in place: 1 share link (-revoke-shares)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if rev := lastCLIAudit(t, st)["details"].(map[string]any)["revoked"].(map[string]any); rev["shares"] != float64(2) || rev["shares_left"] != float64(1) {
+		t.Fatalf("audit = %v", rev)
+	}
+}
+
+// A share link name that is kept for its last user, or for nobody since that
+// user was deleted, can be let go from the command line; not one that a link
+// is using.
+func TestUserReleaseLinkName(t *testing.T) {
+	st := storetest.New(t)
+	ctx := context.Background()
+	ann, err := st.CreateUser(ctx, "ann", "", "user", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := st.CreateUser(ctx, "bob", "", "user", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	share := func(u *store.User, slug string) *store.Share {
+		return &store.Share{TokenHash: []byte(auth.NewToken(12)), OwnerID: u.ID, Path: "docs", IsDir: true, Kind: "download",
+			ExpiresAt: time.Now().Add(time.Hour), Slug: slug}
+	}
+	live := share(ann, "team-uploads")
+	for _, sh := range []*store.Share{live, share(ann, "holiday-photos")} {
+		if err := st.CreateShare(ctx, sh); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bad := range [][]string{
+		{"release-link-name"},
+		{"release-link-name", "a", "b"},
+		{"release-link-name", "nobody-has-this"},
+		{"release-link-name", "team-uploads"}, // a link is using it
+	} {
+		if _, err := run(t, st, "", bad...); err == nil {
+			t.Errorf("%v: no error", bad)
+		}
+	}
+	if err := st.CreateShare(ctx, share(bob, "team-uploads")); err == nil {
+		t.Fatal("the name was let go from under its link")
+	}
+
+	// Kept for its user once the link is revoked.
+	if err := st.RevokeShare(ctx, live.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run(t, st, "", "release-link-name", " Team-Uploads ")
+	if err != nil || !strings.Contains(out, "released the link name team-uploads (it was kept for ann until ") {
+		t.Fatalf("release-link-name: %v\n%s", err, out)
+	}
+	if d := lastCLIAudit(t, st); d["command"] != "user release-link-name" || d["details"].(map[string]any)["owner"] != "ann" {
+		t.Fatalf("audit = %v", d)
+	}
+	if err := st.CreateShare(ctx, share(bob, "team-uploads")); err != nil {
+		t.Fatalf("the released name: %v", err)
+	}
+
+	// Kept for nobody once the user is deleted.
+	if _, err := st.DeleteUser(ctx, ann.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateShare(ctx, share(bob, "holiday-photos")); err == nil {
+		t.Fatal("the name of a deleted user was handed out at once")
+	}
+	if out, err = run(t, st, "", "release-link-name", "holiday-photos"); err != nil || !strings.Contains(out, "kept for a user who was deleted until ") {
+		t.Fatalf("release-link-name: %v\n%s", err, out)
+	}
+	if err := st.CreateShare(ctx, share(bob, "holiday-photos")); err != nil {
+		t.Fatalf("the released name: %v", err)
+	}
+}
+
 func TestPlural(t *testing.T) {
 	for n, want := range map[int64]string{0: "0 linked sign-in identities", 1: "1 linked sign-in identity", 2: "2 linked sign-in identities"} {
 		if got := plural(n, "linked sign-in identity"); got != want {

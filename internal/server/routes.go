@@ -115,6 +115,7 @@ func (s *Server) routes() {
 	s.handle("GET /api/admin/audit", s.handleAdminAudit, adminOnly())
 	s.handle("GET /api/admin/tokens", s.handleAdminTokens, adminOnly())
 	s.handle("DELETE /api/admin/tokens/{id}", s.handleAdminRevokeToken, adminOnly())
+	s.handle("DELETE /api/admin/share-names/{slug}", s.handleAdminReleaseShareName, adminOnly())
 
 	// Unknown API paths: authenticate first so nothing is revealed, then 404.
 	s.handle("/api/", func(w http.ResponseWriter, r *http.Request) {

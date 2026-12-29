@@ -129,7 +129,8 @@ func (s *Store) SetPassword(ctx context.Context, id int64, hash string, mustChan
 // DeleteUser removes the user and what belongs to them, the invites they
 // made that nobody has redeemed included: the reference from an invite to
 // its creator would otherwise just be cleared, leaving the invite usable.
-// It returns how many invites that were.
+// It returns how many invites that were. The user's share link names stay
+// taken for a while longer (see ShareNameDeletedHold).
 func (s *Store) DeleteUser(ctx context.Context, id int64) (int64, error) {
 	var invites int64
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -143,6 +144,12 @@ func (s *Store) DeleteUser(ctx context.Context, id int64) (int64, error) {
 			return err
 		}
 		invites = tag.RowsAffected()
+		// The names lose their owner with the user and would be nobody's to
+		// use again until their time is over: that time is cut short.
+		if _, err := tx.Exec(ctx, `UPDATE share_names SET held_until = LEAST(held_until, $2) WHERE owner_id = $1`,
+			id, time.Now().Add(ShareNameDeletedHold)); err != nil {
+			return err
+		}
 		return affected(tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id))
 	})
 	return invites, err

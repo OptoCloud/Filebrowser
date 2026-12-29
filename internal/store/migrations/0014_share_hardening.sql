@@ -8,8 +8,9 @@ CREATE INDEX shares_token ON shares (token_id) WHERE token_id IS NOT NULL;
 -- been handed out must not start leading to someone else's share when its
 -- own is revoked or deleted, so another user can take a name only once
 -- held_until has passed: a year (store.ShareNameQuarantine) after the last
--- share that carried it was due to expire. Deleting the user does not free
--- their names early.
+-- share that carried it was due to expire. Deleting the user does not hand
+-- their names out at once either: they stay taken for 30 days more at most
+-- (store.ShareNameDeletedHold). An administrator can release a name sooner.
 CREATE TABLE share_names (
     slug       TEXT PRIMARY KEY,
     owner_id   BIGINT REFERENCES users ON DELETE SET NULL,

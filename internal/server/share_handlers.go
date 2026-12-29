@@ -99,6 +99,14 @@ func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, out)
 }
 
+// Audit events of link names. A refused name is recorded because the
+// refusal says that someone has the name: asking for many shows as much in
+// the log, whatever else the requests come to.
+const (
+	auditShareNameRefused  = "share.name_refused"
+	auditShareNameReleased = "admin.share_name_release"
+)
+
 func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 	var req shares.CreateRequest
 	if !httpx.Decode(w, r, &req) {
@@ -115,6 +123,9 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 	}
 	sh, token, err := s.shares.Create(ctx, id, req)
 	if ie, ok := errors.AsType[shares.InputError](err); ok {
+		if ie == shares.ErrNameTaken {
+			s.audit.Log(ctx, auditShareNameRefused, strings.ToLower(strings.TrimSpace(req.Slug)), nil)
+		}
 		httpx.Error(w, http.StatusBadRequest, ie.Error())
 		return
 	} else if errors.Is(err, shares.ErrTokenUpload) {
@@ -150,6 +161,35 @@ func (s *Server) handleRevokeShare(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit.Log(ctx, audit.ShareRevoked, sh.Path, map[string]any{"share_id": sid})
 	httpx.OK(w)
+}
+
+// handleAdminReleaseShareName lets go of a link name that is kept for the
+// user who last used it, or for nobody since that user was deleted (see
+// store.ShareNameQuarantine), so that it can be put on a new link. Links with
+// the name that are still in circulation will lead to that new link, which
+// is why it takes an administrator, and a recent login like the other things
+// an administrator's session can leave behind.
+func (s *Server) handleAdminReleaseShareName(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if !requireFreshLoginTo(w, httpx.IdentityFrom(ctx), freshToRelease) {
+		return
+	}
+	slug := strings.ToLower(strings.TrimSpace(r.PathValue("slug")))
+	name, err := s.store.ReleaseShareName(ctx, slug, time.Now())
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		httpx.Error(w, http.StatusNotFound, "nobody holds that link name")
+		return
+	case errors.Is(err, store.ErrConflict):
+		httpx.ErrorCode(w, http.StatusConflict, "name_in_use", "a share link is using that name: revoke the link first")
+		return
+	case err != nil:
+		httpx.InternalError(w, r, err)
+		return
+	}
+	s.audit.Log(ctx, auditShareNameReleased, name.Slug, map[string]any{"owner_id": name.OwnerID, "owner": name.Owner,
+		"held_until": name.HeldUntil})
+	httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "name": name})
 }
 
 // Share origin (public)

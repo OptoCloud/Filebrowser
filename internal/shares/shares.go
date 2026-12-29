@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -38,6 +39,11 @@ const MinPasswordLen = 10
 type InputError string
 
 func (e InputError) Error() string { return string(e) }
+
+// ErrNameTaken is the InputError for a link name that cannot be had. It is
+// the one answer for every such name: in use, retired by another user, or on
+// a link of the owner's own. It does not say that a link with the name works.
+const ErrNameTaken = InputError("that link name is not available")
 
 type Service struct {
 	Store  *store.Store
@@ -138,6 +144,13 @@ func (s *Service) Create(ctx context.Context, id *httpx.Identity, req CreateRequ
 	if req.MaxBytes < 0 || req.MaxFiles < 0 || req.MaxFileBytes < 0 {
 		return nil, "", InputError("limits cannot be negative")
 	}
+	// The counts are 32-bit columns. A larger one is refused here, with the
+	// other mistakes: what the store cannot hold must not be found out after
+	// the link name was asked for, where the failure would say whether the
+	// name was free (see store.CreateShare).
+	if req.MaxDownloads > math.MaxInt32 || req.MaxFiles > math.MaxInt32 {
+		return nil, "", InputError("limits are too large")
+	}
 	for _, t := range req.AllowedTypes {
 		if !slices.Contains(files.Categories, t) {
 			return nil, "", InputError("unknown file type " + strconv.Quote(t))
@@ -186,11 +199,8 @@ func (s *Service) Create(ctx context.Context, id *httpx.Identity, req CreateRequ
 			sh.ExpiresAt = t.ExpiresAt.UTC()
 		}
 	}
-	// One answer for every name that cannot be had: in use, retired by
-	// another user, or on a link of the owner's own. It does not say that a
-	// link with the name works now.
 	if err := s.Store.CreateShare(ctx, sh); errors.Is(err, store.ErrConflict) {
-		return nil, "", InputError("that link name is not available")
+		return nil, "", ErrNameTaken
 	} else if err != nil {
 		return nil, "", err
 	}

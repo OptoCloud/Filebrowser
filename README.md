@@ -142,9 +142,19 @@ Instead of the random token a link can carry a name of the owner's choosing
 (`/s/holiday-photos`). A name is as secret as it is hard to guess, and it stays
 with the user who used it: they can put it on a new link once the old one is
 revoked, while nobody else can take it until a year after the last link that
-carried it was due to expire, not even after that user is deleted. A name that
-cannot be had is refused in the same words whatever the reason, and an account
-can ask for 12 names in a row, then 6 a minute.
+carried it was due to expire. When that user is deleted, their names stay taken
+for 30 days more at most. A name that cannot be had is refused in the same words
+whatever the reason, each refusal is written to the audit log
+(`share.name_refused`), and an account can ask for 12 names in a row, then 6 a
+minute.
+
+An admin can release a kept name sooner, so that anyone can put it on a new
+link: `filebrowser user release-link-name <name>` on the server, "Release a link
+name" on the Shares page, or `DELETE /api/admin/share-names/{name}` (with a
+recent login; recorded as `admin.share_name_release`). Links with that name that
+are still in circulation then lead to whatever link takes the name next, so a
+name is not released while a link that works is using it: revoke that link
+first.
 
 ## API tokens
 

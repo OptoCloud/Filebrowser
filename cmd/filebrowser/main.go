@@ -48,6 +48,8 @@ commands:
   user oidc-unlink <name> -issuer <i> -subject <s> | -all
   user mfa <name> required|exempt       require two-factor login, or exempt a
                                         non-admin user from it
+  user release-link-name <link-name>    free a share link name that is kept
+                                        for the user who last used it
 
 The config path defaults to $FB_CONFIG or ./filebrowser.toml.
 `

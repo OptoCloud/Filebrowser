@@ -175,6 +175,15 @@ export interface Share {
   token_id: number | null;
 }
 
+/** A link name that was kept, as an administrator's release of it answers. */
+export interface ShareName {
+  slug: string;
+  /** Null for a name whose user was deleted. */
+  owner_id: number | null;
+  owner: string | null;
+  held_until: string;
+}
+
 export interface ApiToken {
   id: number;
   user_id: number;

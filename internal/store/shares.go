@@ -65,35 +65,95 @@ const shareCols = `id, token_hash, owner_id, path, is_dir, kind, password_hash, 
 // time for the shares that existed before it.)
 const ShareNameQuarantine = 365 * 24 * time.Hour
 
+// ShareNameDeletedHold is how long the link names of a deleted user stay
+// taken, where ShareNameQuarantine would keep them for longer. They have no
+// owner who could use them again, so the full time would only keep them from
+// everyone; this still leaves the links that are in circulation a while to
+// be forgotten. An administrator can let a name go sooner (ReleaseShareName).
+const ShareNameDeletedHold = 30 * 24 * time.Hour
+
 // CreateShare stores a new share. One with a link name also takes the name:
 // ErrConflict if it is another user's (see ShareNameQuarantine) or is on one
 // of the owner's own shares that has not been revoked.
 func (s *Store) CreateShare(ctx context.Context, sh *Share) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if sh.Slug != "" {
-			tag, err := tx.Exec(ctx, `INSERT INTO share_names AS n (slug, owner_id, held_until) VALUES ($1, $2, $3)
-				ON CONFLICT (slug) DO UPDATE SET owner_id = EXCLUDED.owner_id, held_until = GREATEST(n.held_until, EXCLUDED.held_until)
-				WHERE n.owner_id = EXCLUDED.owner_id OR n.held_until < now()`,
-				sh.Slug, sh.OwnerID, sh.ExpiresAt.Add(ShareNameQuarantine))
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() == 0 {
-				return ErrConflict
-			}
-		}
-		return tx.QueryRow(ctx, `INSERT INTO shares (token_hash, owner_id, path, is_dir, kind, password_hash, expires_at, max_downloads, file_id,
+		// The share is stored before its name is asked for. What makes a share
+		// impossible to store then fails in the same way whoever has the
+		// name, and so does not tell a name that is taken from one that is
+		// free without leaving a share behind.
+		err := tx.QueryRow(ctx, `INSERT INTO shares (token_hash, owner_id, path, is_dir, kind, password_hash, expires_at, max_downloads, file_id,
 				max_bytes, max_files, max_file_bytes, allowed_types, single_session, slug, title, note, ask_name, token_id)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING id, created_at`,
 			sh.TokenHash, sh.OwnerID, sh.Path, sh.IsDir, sh.Kind, sh.PasswordHash, sh.ExpiresAt, sh.MaxDownloads, sh.FileID,
 			sh.MaxBytes, sh.MaxFiles, sh.MaxFileBytes, append([]string{}, sh.AllowedTypes...), sh.SingleSession,
 			sh.Slug, sh.Title, sh.Note, sh.AskName, sh.TokenID,
 		).Scan(&sh.ID, &sh.CreatedAt)
+		if err != nil || sh.Slug == "" {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO share_names AS n (slug, owner_id, held_until) VALUES ($1, $2, $3)
+			ON CONFLICT (slug) DO UPDATE SET owner_id = EXCLUDED.owner_id, held_until = GREATEST(n.held_until, EXCLUDED.held_until)
+			WHERE n.owner_id = EXCLUDED.owner_id OR n.held_until < now()`,
+			sh.Slug, sh.OwnerID, sh.ExpiresAt.Add(ShareNameQuarantine))
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrConflict // rolls the share back
+		}
+		return nil
 	})
 	if isUniqueViolation(err) {
-		return ErrConflict // the name is on a share of the owner's that is not revoked
+		return ErrConflict // the name is on a share that is not revoked
 	}
 	return err
+}
+
+// ShareName is a link name that is taken, and by whom.
+type ShareName struct {
+	Slug string `json:"slug"`
+	// OwnerID and Owner are nil for a name whose user was deleted.
+	OwnerID   *int64    `json:"owner_id"`
+	Owner     *string   `json:"owner"`
+	HeldUntil time.Time `json:"held_until"`
+}
+
+// ReleaseShareName lets go of a link name before its time is over (see
+// ShareNameQuarantine), so that any user can put it on a share. That is an
+// administrator's decision: links with the name may still be in circulation,
+// and will lead to whatever share takes it next. It returns what was held.
+//
+// ErrNotFound if nobody holds the name, and ErrConflict if a share that has
+// neither been revoked nor expired carries it: the name is not taken from
+// under a link that works. A share that has expired but is still on record
+// is marked revoked, since it would keep the name to itself otherwise.
+func (s *Store) ReleaseShareName(ctx context.Context, slug string, at time.Time) (*ShareName, error) {
+	var name ShareName
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `SELECT n.slug, n.owner_id, u.username, n.held_until
+			FROM share_names n LEFT JOIN users u ON u.id = n.owner_id WHERE n.slug = $1 FOR UPDATE OF n`, slug).
+			Scan(&name.Slug, &name.OwnerID, &name.Owner, &name.HeldUntil)
+		if err != nil {
+			return notFound(err)
+		}
+		var inUse bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM shares
+			WHERE slug = $1 AND revoked_at IS NULL AND expires_at > $2)`, slug, at).Scan(&inUse); err != nil {
+			return err
+		}
+		if inUse {
+			return ErrConflict
+		}
+		if _, err := tx.Exec(ctx, `UPDATE shares SET revoked_at = $2 WHERE slug = $1 AND revoked_at IS NULL`, slug, at); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM share_names WHERE slug = $1`, slug)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &name, nil
 }
 
 // ShareBySlug finds the share that currently has the link name slug.

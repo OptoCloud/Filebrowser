@@ -4,8 +4,9 @@
   import { formatDate, formatSize, parentPath } from '#lib/format.js';
   import { filesHref } from '#lib/nav.js';
   import { LatestRequest } from '#lib/latest.js';
-  import type { Share } from '#lib/types.js';
+  import type { Share, ShareName } from '#lib/types.js';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import Modal from '#lib/components/Modal.svelte';
 
   let shares = $state<Share[]>([]);
   let loaded = $state(false);
@@ -51,6 +52,38 @@
     void load();
   }
 
+  // A link name stays with the user who last used it, also after that user
+  // is deleted. An administrator can let one go so that it can be used again.
+  let releasing = $state(false);
+  let releaseName = $state('');
+  let releaseErr = $state('');
+  let released = $state('');
+  let releaseBusy = $state(false);
+
+  function openRelease() {
+    releasing = true;
+    releaseName = releaseErr = released = '';
+  }
+
+  async function release(e: Event) {
+    e.preventDefault();
+    releaseErr = released = '';
+    releaseBusy = true;
+    try {
+      const slug = releaseName.trim().toLowerCase();
+      const r = await del<{ name: ShareName }>(
+        '/api/admin/share-names/' + encodeURIComponent(slug)
+      );
+      const n = r.name;
+      released = `Released “${n.slug}”. It was kept for ${n.owner ?? 'a user who was deleted'} until ${formatDate(n.held_until)}.`;
+      releaseName = '';
+    } catch (x) {
+      releaseErr = errorMessage(x);
+    } finally {
+      releaseBusy = false;
+    }
+  }
+
   function status(s: Share): string {
     if (s.revoked_at) return 'revoked';
     if (new Date(s.expires_at).getTime() < Date.now()) return 'expired';
@@ -74,7 +107,8 @@
     </label>
     {#if isAdmin}<label class="inline small">
         <input type="checkbox" bind:checked={all} /> All users
-      </label>{/if}
+      </label>
+      <button class="small" onclick={openRelease}>Release a link name</button>{/if}
   </div>
   <p class="muted small">
     Links are shown only once, when created. Create a share from the file browser.
@@ -144,6 +178,38 @@
   >
     <p>The link for "{revoking.name}" will stop working immediately.</p>
   </ConfirmDialog>
+{/if}
+
+{#if releasing}
+  <Modal title="Release a link name" onclose={() => (releasing = false)}>
+    <form id="release-form" onsubmit={release}>
+      <p class="small muted">
+        A link name stays with the user who last used it for a year after its link was due to
+        expire, and for up to 30 days after that user is deleted. Releasing it lets anyone put it on
+        a new link: links with this name that are still in circulation will then lead there. A name
+        that a working link is using cannot be released; revoke the link first.
+      </p>
+      <label class="field">
+        Link name
+        <input
+          bind:value={releaseName}
+          required
+          minlength="3"
+          maxlength="64"
+          placeholder="e.g. team-uploads"
+          autocomplete="off"
+        />
+      </label>
+      {#if releaseErr}<div class="error" role="alert">{releaseErr}</div>{/if}
+      {#if released}<div class="notice" role="status">{released}</div>{/if}
+    </form>
+    {#snippet footer()}
+      <button onclick={() => (releasing = false)}>Close</button>
+      <button class="danger solid" type="submit" form="release-form" disabled={releaseBusy}>
+        Release
+      </button>
+    {/snippet}
+  </Modal>
 {/if}
 
 <style>

@@ -57,6 +57,8 @@ func userCmd(ctx context.Context, cfg config.Config, st *store.Store, args []str
 		return c.oidcList(rest)
 	case "oidc-unlink":
 		return c.oidcUnlink(rest)
+	case "release-link-name":
+		return c.releaseLinkName(rest)
 	}
 	return fmt.Errorf("unknown user subcommand %q", sub)
 }
@@ -465,6 +467,35 @@ func (c *userCLI) oidcUnlink(args []string) error {
 		fmt.Printf("note: %s has no password and no linked sign-in identity left; set one with: user reset-password %s\n",
 			u.Username, u.Username)
 	}
+	return nil
+}
+
+// releaseLinkName lets go of a share link name that is kept for the user who
+// last used it, or for nobody since that user was deleted, so that it can be
+// put on a new link. Links with the name that are still in circulation will
+// lead to that new link.
+func (c *userCLI) releaseLinkName(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: user release-link-name <link-name>")
+	}
+	slug := strings.ToLower(strings.TrimSpace(args[0]))
+	name, err := c.st.ReleaseShareName(c.ctx, slug, time.Now())
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return fmt.Errorf("nobody holds the link name %q", slug)
+	case errors.Is(err, store.ErrConflict):
+		return fmt.Errorf("a share link is using the name %q: revoke the link first", slug)
+	case err != nil:
+		return err
+	}
+	c.log("user release-link-name", name.Slug, map[string]any{"owner_id": name.OwnerID, "owner": name.Owner,
+		"held_until": name.HeldUntil})
+	who := "a user who was deleted"
+	if name.Owner != nil {
+		who = *name.Owner
+	}
+	fmt.Printf("released the link name %s (it was kept for %s until %s)\n", name.Slug, who,
+		name.HeldUntil.UTC().Format(time.RFC3339))
 	return nil
 }
 

@@ -396,6 +396,137 @@ func TestLinkNamesStayWithTheirUser(t *testing.T) {
 	expect(t, b.do("POST", "/api/shares", map[string]any{"path": "bob/inbox", "kind": "upload", "slug": "long-gone"}), 200)
 }
 
+// A share that cannot be stored is refused before its link name is asked for,
+// in the same words whoever has the name, and leaves nothing behind: the
+// refusal does not tell a name that is taken from one that is free. A name
+// that is refused is recorded.
+func TestShareLimitsTellNothingAboutNames(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.user("ann", "user", store.Grant{Path: "ann", Permission: "write"})
+	bob := h.user("bob", "user", store.Grant{Path: "bob", Permission: "write"})
+	h.user("cat", "user", store.Grant{Path: "cat", Permission: "write"})
+	for _, name := range []string{"ann", "bob", "cat"} {
+		write(t, h.root, name+"/inbox/keep", "")
+	}
+	write(t, h.root, "bob/a.txt", "a")
+	a, b := h.login("ann"), h.login("bob")
+	expect(t, a.do("POST", "/api/shares", map[string]any{"path": "ann/inbox", "kind": "upload", "slug": "press-kit"}), 200)
+	refusals := func() []*store.AuditEntry {
+		t.Helper()
+		list, err := h.store.Audit(ctx, store.AuditQuery{Action: auditShareNameRefused})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return list
+	}
+
+	// More than the 32-bit columns hold.
+	const tooMany = 3_000_000_000
+	for _, req := range []map[string]any{
+		{"path": "bob/a.txt", "max_downloads": tooMany},
+		{"path": "bob/inbox", "kind": "upload", "max_files": tooMany},
+	} {
+		var answers []string
+		for _, slug := range []string{"press-kit", "nobody-has-this", ""} {
+			req["slug"] = slug
+			rec := b.do("POST", "/api/shares", req)
+			expect(t, rec, 400)
+			answers = append(answers, rec.Body.String())
+		}
+		if answers[0] != answers[1] || answers[1] != answers[2] || !strings.Contains(answers[0], "too large") {
+			t.Errorf("%v is answered %s with a name that is taken, %s with one that is free and %s without one",
+				req, answers[0], answers[1], answers[2])
+		}
+	}
+	if list, err := h.store.Shares(ctx, bob.ID); err != nil || len(list) != 0 {
+		t.Fatalf("shares stored by what was refused: %v %v", list, err)
+	}
+	if n := len(refusals()); n != 0 {
+		t.Fatalf("%d names recorded as refused before any was asked for", n)
+	}
+	// The name that was free still is, for someone else too.
+	expect(t, h.login("cat").do("POST", "/api/shares", map[string]any{"path": "cat/inbox", "kind": "upload", "slug": "nobody-has-this"}), 200)
+	// What the columns do hold is taken, and a download link has no limit on files.
+	expect(t, b.do("POST", "/api/shares", map[string]any{"path": "bob/a.txt", "max_downloads": 1<<31 - 1}), 200)
+	expect(t, b.do("POST", "/api/shares", map[string]any{"path": "bob/a.txt", "max_files": tooMany}), 200)
+
+	// A name that cannot be had is refused as before, and the log says who
+	// asked for which.
+	rec := b.do("POST", "/api/shares", map[string]any{"path": "bob/a.txt", "slug": " Press-Kit "})
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "not available") {
+		t.Fatalf("a name that is taken: %d %s", rec.Code, rec.Body.String())
+	}
+	if list := refusals(); len(list) != 1 || list[0].Target != "press-kit" || list[0].UserID == nil || *list[0].UserID != bob.ID {
+		t.Fatalf("refused names in the log: %+v", list)
+	}
+	if list, err := h.store.Shares(ctx, bob.ID); err != nil || len(list) != 2 {
+		t.Fatalf("bob has %d shares, want the two that were made: %v", len(list), err)
+	}
+}
+
+// An administrator can let go of a link name that is kept for its last user,
+// or for nobody since that user was deleted, with a recent login and on
+// record; not of one that a link is using.
+func TestAdminReleasesLinkName(t *testing.T) {
+	h := newHarness(t)
+	admin := h.user("root", "admin")
+	ann := h.user("ann", "user", store.Grant{Path: "ann", Permission: "write"})
+	bob := h.user("bob", "user", store.Grant{Path: "bob", Permission: "write"})
+	write(t, h.root, "ann/inbox/keep", "")
+	write(t, h.root, "bob/inbox/keep", "")
+	b := h.session(bob, time.Minute)
+	mine := map[string]any{"path": "ann/inbox", "kind": "upload", "slug": "team-uploads"}
+	theirs := map[string]any{"path": "bob/inbox", "kind": "upload", "slug": "team-uploads"}
+	expect(t, h.session(ann, time.Minute).do("POST", "/api/shares", mine), 200)
+	fresh, stale := h.sessionBy(admin, time.Minute, "password"), h.sessionBy(admin, time.Hour, "password")
+	const release = "/api/admin/share-names/"
+
+	// Not from under a link that works.
+	expectCode(t, fresh.do("DELETE", release+"team-uploads", nil), 409, "name_in_use")
+	expect(t, h.share().do("GET", "/s/team-uploads/api/info", nil), 200)
+
+	// The user leaves and the account is deleted: the published name is
+	// nobody's, and nobody can put it on a new link.
+	expect(t, fresh.do("DELETE", "/api/admin/users/"+itoa(ann.ID), nil), 200)
+	expect(t, h.share().do("GET", "/s/team-uploads/api/info", nil), 404)
+	expect(t, b.do("POST", "/api/shares", theirs), 400)
+
+	// Letting it go is an administrator's decision, and not one for a
+	// session that may be a copy.
+	expect(t, b.do("DELETE", release+"team-uploads", nil), 403)
+	expectCode(t, stale.do("DELETE", release+"team-uploads", nil), 401, "reauth_required")
+	expect(t, b.do("POST", "/api/shares", theirs), 400)
+	expect(t, fresh.do("DELETE", release+"nobody-has-this", nil), 404)
+
+	rec := fresh.do("DELETE", release+"Team-Uploads", nil)
+	expect(t, rec, 200)
+	got := decode[struct {
+		Name store.ShareName `json:"name"`
+	}](t, rec).Name
+	if got.Slug != "team-uploads" || got.OwnerID != nil || got.Owner != nil || got.HeldUntil.After(time.Now().Add(store.ShareNameDeletedHold+time.Minute)) {
+		t.Fatalf("released = %+v", got)
+	}
+	if d := h.lastAudit(auditShareNameReleased); d["held_until"] == nil || d["owner"] != nil {
+		t.Fatalf("audit = %v", d)
+	}
+	expect(t, fresh.do("DELETE", release+"team-uploads", nil), 404)
+
+	// The name is anyone's now, and its new user's from then on.
+	expect(t, b.do("POST", "/api/shares", theirs), 200)
+	expect(t, h.share().do("GET", "/s/team-uploads/api/info", nil), 200)
+	expectCode(t, fresh.do("DELETE", release+"team-uploads", nil), 409, "name_in_use")
+
+	// A name kept for a user who is still there is released the same way,
+	// once its link is revoked; the log says whose it was.
+	list := decode[[]map[string]any](t, b.do("GET", "/api/shares", nil))
+	expect(t, b.do("DELETE", "/api/shares/"+itoa(int64(list[0]["id"].(float64))), nil), 200)
+	expect(t, fresh.do("DELETE", release+"team-uploads", nil), 200)
+	if d := h.lastAudit(auditShareNameReleased); d["owner"] != "bob" || d["owner_id"] != float64(bob.ID) {
+		t.Fatalf("audit = %v", d)
+	}
+}
+
 // Asking for link names is limited per account: each answer says whether
 // someone has the name.
 func TestLinkNameProbingIsLimited(t *testing.T) {
