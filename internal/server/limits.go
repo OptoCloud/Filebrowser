@@ -27,6 +27,10 @@ var (
 	badTokens = perMinute{30, 60}
 	// Policy violation reports that are logged.
 	policyReports = perMinute{10, 20}
+	// Refused provider (OIDC) logins that are recorded in the audit log.
+	oidcDenials = perMinute{6, 12}
+	// Test pings of webhooks, per user.
+	hookTests = perMinute{6, 6}
 	// Invite lookups, passkey logins and WebAuthn ceremonies started.
 	inviteLookups = perMinute{10, 20}
 	passkeyLogins = perMinute{30, 30}

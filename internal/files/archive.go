@@ -11,6 +11,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -46,7 +47,60 @@ const (
 	max7zHeader     = 1 << 20
 )
 
-var inspecting = make(chan struct{}, 2)
+// Reading an index may take maxZipDirectory of memory or a scan as long as
+// the caller's deadline, so only maxInspecting are read at once, and for one
+// user only maxInspectingPerUser of them: whoever keeps slow scans going
+// uses up their own share and not everyone's.
+const (
+	maxInspecting        = 4
+	maxInspectingPerUser = 2
+)
+
+// ErrArchiveBusy reports that the user is already having as many archives
+// read as one user may.
+var ErrArchiveBusy = errors.New("too many archives being read")
+
+// inspectGate counts the archives being read, in all and for each user.
+type inspectGate struct {
+	global  chan struct{}
+	perUser int
+
+	mu    sync.Mutex
+	users map[int64]int
+}
+
+func newInspectGate(global, perUser int) *inspectGate {
+	return &inspectGate{global: make(chan struct{}, global), perUser: perUser, users: map[int64]int{}}
+}
+
+var inspecting = newInspectGate(maxInspecting, maxInspectingPerUser)
+
+// acquire reserves a slot for userID. It fails at once when the user has
+// their share already, so that their further requests do not queue up for
+// the slots the others wait for; for one of those it waits until ctx is done.
+func (g *inspectGate) acquire(ctx context.Context, userID int64) (func(), error) {
+	g.mu.Lock()
+	if g.users[userID] >= g.perUser {
+		g.mu.Unlock()
+		return nil, ErrArchiveBusy
+	}
+	g.users[userID]++
+	g.mu.Unlock()
+	release := func() {
+		g.mu.Lock()
+		if g.users[userID]--; g.users[userID] <= 0 {
+			delete(g.users, userID)
+		}
+		g.mu.Unlock()
+	}
+	select {
+	case g.global <- struct{}{}:
+		return func() { <-g.global; release() }, nil
+	case <-ctx.Done():
+		release()
+		return nil, ctx.Err()
+	}
+}
 
 // IsArchive reports verified types InspectArchive understands.
 func IsArchive(mime string) bool {
@@ -58,20 +112,19 @@ func IsArchive(mime string) bool {
 	return false
 }
 
-// InspectArchive reads the index of the archive f (size bytes, of the
-// verified type mime), returning up to limit entries; with limit 0 it only
-// summarises, and does not walk formats that have no central index (tar).
-// The archive is untrusted: nothing is decompressed into memory, and scans
-// stop at ctx's deadline.
-func InspectArchive(ctx context.Context, f io.ReaderAt, size int64, mime string, limit int) (*Archive, error) {
-	// An index may take maxZipDirectory of memory or a long scan: only a
-	// few are read at once, whoever asks.
-	select {
-	case inspecting <- struct{}{}:
-		defer func() { <-inspecting }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+// InspectArchive reads, for the user userID, the index of the archive f
+// (size bytes, of the verified type mime), returning up to limit entries;
+// with limit 0 it only summarises, and does not walk formats that have no
+// central index (tar). The archive is untrusted: nothing is decompressed
+// into memory, and scans stop at ctx's deadline. It fails with
+// ErrArchiveBusy when the user has too many being read already, and with
+// ctx's error when no slot came free in time.
+func InspectArchive(ctx context.Context, userID int64, f io.ReaderAt, size int64, mime string, limit int) (*Archive, error) {
+	release, err := inspecting.acquire(ctx, userID)
+	if err != nil {
+		return nil, err
 	}
+	defer release()
 	switch mime {
 	case "application/zip":
 		return inspectZip(f, size, limit)

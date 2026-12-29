@@ -4,6 +4,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"path"
 	"regexp"
 
 	"filebrowser/internal/files"
@@ -52,12 +54,55 @@ func FileError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
-// Bearer tokens in URL paths (share links, signed links, invites).
-var tokenInPath = regexp.MustCompile(`^/(s|x|invite)/[^/]+`)
+// Bearer tokens in URL paths (share links, signed links, invites): at the
+// start of a path, and anywhere in a text that is not known to be one.
+var (
+	tokenInPath = regexp.MustCompile(`^/(s|x|invite)/[^/]+`)
+	tokenInText = regexp.MustCompile(`(?i)(?:/|%2f)(s|x|invite)(?:/|%2f)[^/?#\s"'<>\\]+`)
+)
 
 // RedactPath hides bearer tokens in a URL path before it is logged.
-func RedactPath(path string) string {
-	return tokenInPath.ReplaceAllString(path, "/$1/***")
+func RedactPath(p string) string {
+	if tokenInPath.MatchString(p) {
+		return tokenInPath.ReplaceAllString(p, "/$1/***")
+	}
+	// "//s/<token>" and "/./s/<token>" are answered with a redirect to the
+	// path they clean to, so they name the token as well.
+	if clean := path.Clean("/" + p); clean != p && tokenInPath.MatchString(clean) {
+		return tokenInPath.ReplaceAllString(clean, "/$1/***")
+	}
+	return p
+}
+
+// RedactURL makes an address that came from outside (a browser's report)
+// fit to log: its scheme, host and path, with bearer tokens hidden. The
+// query and fragment are left out, which may hold secrets of their own, and
+// so is the content of a data: or blob: address. What cannot be taken apart
+// is not logged at all: no page is served at such an address, so no browser
+// reports one, and where its path begins would be a guess.
+func RedactURL(raw string) string {
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil:
+		return "(not an address)"
+	case u.Opaque != "":
+		return u.Scheme + ":"
+	case u.Host != "" && u.Scheme != "":
+		return u.Scheme + "://" + u.Host + RedactPath(u.Path)
+	case u.Host != "":
+		return "//" + u.Host + RedactPath(u.Path)
+	case u.Scheme != "":
+		return u.Scheme + ":" + RedactPath(u.Path)
+	}
+	// No address at all (a keyword such as "inline"), or a path alone.
+	return RedactText(RedactPath(u.Path))
+}
+
+// RedactText hides bearer tokens in paths that appear anywhere in s, for
+// text that only may hold an address. It errs towards hiding too much: a
+// path is matched in any case and with its slashes written as %2F.
+func RedactText(s string) string {
+	return tokenInText.ReplaceAllString(s, "/$1/***")
 }
 
 func InternalError(w http.ResponseWriter, r *http.Request, err error) {

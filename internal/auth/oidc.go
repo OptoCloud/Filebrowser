@@ -171,59 +171,69 @@ func (o *OIDC) Start(ctx context.Context, w http.ResponseWriter, providerID stri
 }
 
 // Callback validates the provider response and returns the verified identity.
+// A refusal is an *OIDCFailure, which says what of it may be recorded.
 func (o *OIDC) Callback(ctx context.Context, w http.ResponseWriter, r *http.Request) (*OIDCIdentity, error) {
 	c, err := r.Cookie(o.cookieName())
 	if err != nil {
-		return nil, errors.New("missing state cookie")
+		return nil, oidcFail(OIDCNoState, errors.New("missing state cookie"))
 	}
 	ClearCookie(w, o.cookieName(), o.secure, http.SameSiteLaxMode)
 	ct, err := base64.RawURLEncoding.DecodeString(c.Value)
 	if err != nil {
-		return nil, errors.New("bad state cookie")
+		return nil, oidcFail(OIDCNoState, errors.New("bad state cookie"))
 	}
 	raw, err := o.keys.Decrypt(ct, []byte("oidc-state"))
 	if err != nil {
-		return nil, errors.New("bad state cookie")
+		return nil, oidcFail(OIDCNoState, errors.New("bad state cookie"))
 	}
 	var st oidcState
 	if err := json.Unmarshal(raw, &st); err != nil || time.Now().Unix() > st.Expires {
-		return nil, errors.New("state expired")
+		return nil, oidcFail(OIDCStateExpired, errors.New("state expired"))
+	}
+	// From here on the request carries a login this server started. What
+	// went wrong with it is told in fixed words (see OIDCFailure).
+	fail := func(reason string, err error) (*OIDCIdentity, error) {
+		f := oidcFail(reason, err)
+		f.Provider = st.Provider
+		return nil, f
 	}
 	q := r.URL.Query()
 	if e := q.Get("error"); e != "" {
-		return nil, fmt.Errorf("provider error: %s", e)
+		f := oidcProviderError(e)
+		f.Provider = st.Provider
+		return nil, f
 	}
 	if q.Get("state") == "" || q.Get("state") != st.State {
-		return nil, errors.New("state mismatch")
+		return fail(OIDCStateMismatch, errors.New("state mismatch"))
 	}
 	p := o.providers[st.Provider]
 	if p == nil {
-		return nil, errors.New("unknown provider")
+		return fail(OIDCUnavailable, errors.New("unknown provider"))
 	}
 	if err := p.init(ctx, o.redirect); err != nil {
-		return nil, err
+		return fail(OIDCUnavailable, err)
 	}
 	tok, err := p.oauth.Exchange(ctx, q.Get("code"), oauth2.VerifierOption(st.Verifier))
 	if err != nil {
-		return nil, fmt.Errorf("code exchange: %w", err)
+		return fail(OIDCExchange, fmt.Errorf("code exchange: %w", err))
 	}
 	rawID, ok := tok.Extra("id_token").(string)
 	if !ok {
-		return nil, errors.New("no id_token in response")
+		return fail(OIDCBadToken, errors.New("no id_token in response"))
 	}
 	idt, err := p.provider.Verifier(&oidc.Config{ClientID: p.cfg.ClientID}).Verify(ctx, rawID)
 	if err != nil {
-		return nil, fmt.Errorf("verify id_token: %w", err)
+		return fail(OIDCBadToken, fmt.Errorf("verify id_token: %w", err))
 	}
 	if idt.Nonce != st.Nonce {
-		return nil, errors.New("nonce mismatch")
+		return fail(OIDCBadToken, errors.New("nonce mismatch"))
 	}
 	var claims map[string]any
 	if err := idt.Claims(&claims); err != nil {
-		return nil, err
+		return fail(OIDCBadToken, err)
 	}
 	if len(p.cfg.AllowedSubjects) > 0 && !slices.Contains(p.cfg.AllowedSubjects, idt.Subject) {
-		return nil, ErrOIDCDenied
+		return fail(OIDCNotAllowed, ErrOIDCDenied)
 	}
 	if len(p.cfg.AllowedGroups) > 0 {
 		groups, _ := claims[p.cfg.GroupsClaim].([]any)
@@ -235,7 +245,7 @@ func (o *OIDC) Callback(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			}
 		}
 		if !ok {
-			return nil, ErrOIDCDenied
+			return fail(OIDCNotAllowed, ErrOIDCDenied)
 		}
 	}
 	username, _ := claims["preferred_username"].(string)

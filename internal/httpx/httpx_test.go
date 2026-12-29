@@ -23,9 +23,56 @@ func TestClientIPTrustsOnlyProxies(t *testing.T) {
 func TestRedactPath(t *testing.T) {
 	for in, want := range map[string]string{
 		"/s/abc/file": "/s/***/file", "/x/tok/name": "/x/***/name", "/invite/tok": "/invite/***", "/api/files": "/api/files",
+		// Paths the mux redirects to the clean one, which names the token.
+		"//s/abc/file": "/s/***/file", "/./invite/tok": "/invite/***", "/a/../x/tok/name": "/x/***/name",
+		// Not a token, and logged as it came.
+		"//api//files": "//api//files", "/files/s/abc": "/files/s/abc", "/": "/", "": "",
 	} {
 		if got := RedactPath(in); got != want {
-			t.Errorf("RedactPath(%q) = %q", in, got)
+			t.Errorf("RedactPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A browser reports whole addresses: the token is hidden wherever the path
+// begins, and what follows the path is not kept.
+func TestRedactURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://share.example/s/abcDEF123/file?dl=1#frag": "https://share.example/s/***/file",
+		"https://share.example/s/abcDEF123":                "https://share.example/s/***",
+		"https://files.example/invite/tok-en_1":            "https://files.example/invite/***",
+		"https://share.example:8443/x/sig.payload/a%20b":   "https://share.example:8443/x/***/a b",
+		"https://user:pw@share.example/s/abc":              "https://share.example/s/***",
+		"https://share.example/%73/abc/file":               "https://share.example/s/***/file",
+		"https://share.example//s/abc/file":                "https://share.example/s/***/file",
+		"//share.example/s/abc":                            "//share.example/s/***",
+		"/s/abc/file?password=hunter2":                     "/s/***/file",
+		"https://files.example/files/docs?token=secret":    "https://files.example/files/docs",
+		"https://files.example/_app/immutable/entry/a.js":  "https://files.example/_app/immutable/entry/a.js",
+		"data:text/html,<a href=/s/abc>":                   "data:",
+		"blob:https://share.example/1b2c":                  "blob:",
+		"inline":                                           "inline",
+		"eval":                                             "eval",
+		"trusted-types-sink":                               "trusted-types-sink",
+		"":                                                 "",
+		// Not parseable as an address: not logged.
+		"https://share.example/s/abc%zz/file?k=v": "(not an address)",
+		"ht tp://share.example/s/abc":             "(not an address)",
+		"https://share.example/s%2Fabc%zz":        "(not an address)",
+	} {
+		if got := RedactURL(in); got != want {
+			t.Errorf("RedactURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for in, want := range map[string]string{
+		`Element innerHTML|<a href="/s/abcDEF/file">`: `Element innerHTML|<a href="/s/***/file">`,
+		"see https://share.example/invite/tok now":    "see https://share.example/invite/*** now",
+		"no address here":                         "no address here",
+		"https://share.example/s%2FabcDEF%2Ffile": "https://share.example/s/***",
+		"/S/abcDEF and /Invite/tok":               "/S/*** and /Invite/***",
+	} {
+		if got := RedactText(in); got != want {
+			t.Errorf("RedactText(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

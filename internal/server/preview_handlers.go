@@ -25,9 +25,9 @@ type fileInfo struct {
 // maxArchiveEntries bounds an archive index sent to a client.
 const maxArchiveEntries = 5000
 
-// inspect returns the verified type of the file at the real path p, cached
-// while its size and modification time are unchanged.
-func (s *Server) inspect(ctx context.Context, p string) (*fileInfo, error) {
+// inspect returns, for the user userID, the verified type of the file at the
+// real path p, cached while its size and modification time are unchanged.
+func (s *Server) inspect(ctx context.Context, userID int64, p string) (*fileInfo, error) {
 	f, fi, err := s.files.FS.OpenFile(p)
 	if err != nil {
 		return nil, err
@@ -51,9 +51,9 @@ func (s *Server) inspect(ctx context.Context, p string) (*fileInfo, error) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		// Summary only (limit 0); a compressed file that is no archive has none.
 		var aerr error
-		info.Archive, aerr = files.InspectArchive(ctx, f, size, t.Mime, 0)
+		info.Archive, aerr = files.InspectArchive(ctx, userID, f, size, t.Mime, 0)
 		cancel()
-		if errors.Is(aerr, context.DeadlineExceeded) || errors.Is(aerr, context.Canceled) {
+		if errors.Is(aerr, context.DeadlineExceeded) || errors.Is(aerr, context.Canceled) || errors.Is(aerr, files.ErrArchiveBusy) {
 			return info, nil // too busy to look: answer without it, and do not cache that
 		}
 	}
@@ -70,7 +70,7 @@ func (s *Server) handleFileInfo(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	info, err := s.inspect(r.Context(), p)
+	info, err := s.inspect(r.Context(), httpx.IdentityFrom(r.Context()).User.ID, p)
 	if err != nil {
 		httpx.FileError(w, r, err)
 		return
@@ -97,8 +97,20 @@ func (s *Server) handleArchiveIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	a, err := files.InspectArchive(ctx, f, fi.Size(), t.Mime, maxArchiveEntries)
-	if err != nil {
+	a, err := files.InspectArchive(ctx, httpx.IdentityFrom(ctx).User.ID, f, fi.Size(), t.Mime, maxArchiveEntries)
+	switch {
+	case errors.Is(err, files.ErrArchiveBusy):
+		// The user's own share of the readers is taken: said at once, so
+		// that their requests do not wait in front of everyone else's.
+		w.Header().Set("Retry-After", "5")
+		httpx.ErrorCode(w, http.StatusTooManyRequests, "busy", "too many archives are being read, try again shortly")
+		return
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		// No reader came free in time; the file was not looked at.
+		w.Header().Set("Retry-After", "10")
+		httpx.ErrorCode(w, http.StatusServiceUnavailable, "busy", "too many archives are being read, try again shortly")
+		return
+	case err != nil:
 		httpx.Error(w, http.StatusUnprocessableEntity, "not a readable archive")
 		return
 	}

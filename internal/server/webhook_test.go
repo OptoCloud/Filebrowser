@@ -150,3 +150,87 @@ func TestWebhookAddresses(t *testing.T) {
 		}
 	}
 }
+
+// A test ping is a call the server makes because a user asked: a user may
+// ask only so often, whichever of their hooks it is for, and a hook that was
+// disabled for failing is not called again.
+func TestWebhookTestIsLimited(t *testing.T) {
+	h := newHarness(t) // the dispatcher is not run: pings only wait
+	ctx := context.Background()
+	hook := map[string]any{"name": "n", "url": "https://example.com/hook", "events": []string{webhooks.FileUploaded}}
+	make := func(c *client) string {
+		rec := c.do("POST", "/api/me/webhooks", hook)
+		expect(t, rec, 200)
+		return itoa(int64(decode[map[string]any](t, rec)["webhook"].(map[string]any)["id"].(float64)))
+	}
+	u := h.session(h.user("quin", "user", store.Grant{Path: "quin", Permission: "write"}), time.Minute)
+	first, second := make(u), make(u)
+	for i := range hookTests.burst {
+		id := first
+		if i%2 == 1 {
+			id = second
+		}
+		expect(t, u.do("POST", "/api/me/webhooks/"+id+"/test", struct{}{}), 200)
+	}
+	for _, id := range []string{first, second} {
+		rec := u.do("POST", "/api/me/webhooks/"+id+"/test", struct{}{})
+		if rec.Code != 429 || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("a ping past the limit: %d", rec.Code)
+		}
+	}
+	// The limit is each user's own.
+	other := h.session(h.user("root", "admin"), time.Minute)
+	theirs := make(other)
+	expect(t, other.do("POST", "/api/me/webhooks/"+theirs+"/test", struct{}{}), 200)
+
+	// Twenty failures in a row disable a hook, and with it its pings.
+	id := int64(decode[[]map[string]any](t, other.do("GET", "/api/me/webhooks", nil))[0]["id"].(float64))
+	for range 20 {
+		if err := h.store.RecordWebhook(ctx, id, time.Now(), 500, "the receiver answered 500", false, 20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec := other.do("POST", "/api/me/webhooks/"+theirs+"/test", struct{}{}); rec.Code != 409 {
+		t.Fatalf("a ping of a disabled webhook: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// What went wrong with a delivery is shown in kind to a user who is no
+// administrator, never as the error, which tells how names resolve from
+// where the server stands; also for a row that an earlier version wrote,
+// and for one written while its owner was an administrator.
+func TestWebhookErrorKindForUsers(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	hook := map[string]any{"name": "n", "url": "https://example.com/hook", "events": []string{webhooks.FileUploaded}}
+	plain := h.user("quin", "user", store.Grant{Path: "quin", Permission: "write"})
+	admin := h.user("root", "admin")
+	lastError := func(u *store.User, text string) any {
+		t.Helper()
+		c := h.session(u, time.Minute)
+		list := decode[[]map[string]any](t, c.do("GET", "/api/me/webhooks", nil))
+		if len(list) == 0 {
+			expect(t, c.do("POST", "/api/me/webhooks", hook), 200)
+			list = decode[[]map[string]any](t, c.do("GET", "/api/me/webhooks", nil))
+		}
+		if err := h.store.RecordWebhook(ctx, int64(list[0]["id"].(float64)), time.Now(), 0, text, false, 20); err != nil {
+			t.Fatal(err)
+		}
+		return decode[[]map[string]any](t, c.do("GET", "/api/me/webhooks", nil))[0]["last_error"]
+	}
+	detail := webhooks.FailConnect + ": dial tcp 10.1.2.3:443: connect: connection refused"
+	for text, want := range map[string]string{
+		"dial tcp 10.1.2.3:443: webhooks to private addresses are for administrators": webhooks.FailOther,
+		"dial tcp: lookup nas.internal on 10.0.0.2:53: no such host":                  webhooks.FailOther,
+		detail:                      webhooks.FailConnect,
+		webhooks.FailAddress:        webhooks.FailAddress,
+		"the receiver answered 503": "the receiver answered 503",
+	} {
+		if got := lastError(plain, text); got != want {
+			t.Errorf("a user is shown %q for %q", got, text)
+		}
+	}
+	if got := lastError(admin, detail); got != detail {
+		t.Errorf("an administrator is shown %q", got)
+	}
+}

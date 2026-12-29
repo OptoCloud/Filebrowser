@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"filebrowser/internal/audit"
@@ -60,13 +62,21 @@ func (s *Server) count(action string, details any) {
 }
 
 func (s *Server) handleListWebhooks(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.Webhooks(r.Context(), httpx.IdentityFrom(r.Context()).User.ID)
+	me := httpx.IdentityFrom(r.Context()).User
+	list, err := s.store.Webhooks(r.Context(), me.ID)
 	if err != nil {
 		httpx.InternalError(w, r, err)
 		return
 	}
 	if list == nil {
 		list = []*store.Webhook{}
+	}
+	if !me.IsAdmin() {
+		// Why a call failed is told in kind only: the error itself says how
+		// names resolve from where the server stands (see webhooks.PublicError).
+		for _, h := range list {
+			h.LastError = webhooks.PublicError(h.LastError)
+		}
 	}
 	httpx.JSON(w, http.StatusOK, list)
 }
@@ -146,16 +156,21 @@ func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.store.DeleteWebhook(r.Context(), httpx.IdentityFrom(r.Context()).User.ID, id); err != nil {
+	me := httpx.IdentityFrom(r.Context()).User.ID
+	if err := s.store.DeleteWebhook(r.Context(), me, id); err != nil {
 		httpx.FileError(w, r, err)
 		return
 	}
+	// What still waits to be sent to it is not sent.
+	s.hooks.Forget(me, id)
 	s.audit.Log(r.Context(), audit.WebhookDeleted, "", map[string]any{"id": id})
 	httpx.OK(w)
 }
 
 // handleTestWebhook sends a "ping" to a webhook; the outcome shows in its
-// last delivery.
+// last delivery. A ping is a call the server makes because a user asked, as
+// often as they ask, so they may ask only so often; and a hook that was
+// disabled for failing is not called again, by a ping either.
 func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(w, r)
 	if !ok {
@@ -167,6 +182,20 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 		httpx.FileError(w, r, err)
 		return
 	}
-	s.hooks.Test(h, me.User.IsAdmin())
+	if h.Disabled {
+		httpx.ErrorCode(w, http.StatusConflict, "disabled", "this webhook was disabled after failing: delete it and add it again")
+		return
+	}
+	if !s.hookTestLimit.Allow(strconv.FormatInt(me.User.ID, 10), time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		httpx.ErrorCode(w, http.StatusTooManyRequests, "rate_limited", "too many tests, try again in a minute")
+		return
+	}
+	if !s.hooks.Test(h, me.User.IsAdmin()) {
+		// The user's deliveries are waiting for receivers that do not keep up.
+		w.Header().Set("Retry-After", "60")
+		httpx.ErrorCode(w, http.StatusTooManyRequests, "busy", "too many deliveries are waiting, try again later")
+		return
+	}
 	httpx.OK(w)
 }

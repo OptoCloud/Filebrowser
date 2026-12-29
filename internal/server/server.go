@@ -62,6 +62,10 @@ type Server struct {
 	tokenLimiter *auth.RateLimiter
 	// reportLimiter bounds the policy violation reports logged per client.
 	reportLimiter *auth.RateLimiter
+	// oidcDenyLimit bounds the refused provider logins recorded per client.
+	oidcDenyLimit *auth.RateLimiter
+	// hookTestLimit bounds the test pings a user can have sent.
+	hookTestLimit *auth.RateLimiter
 	hooks         *webhooks.Dispatcher
 	passwords     *auth.PasswordPolicy
 	sizes         sizeCache
@@ -123,6 +127,8 @@ func New(d Deps) (*Server, error) {
 		dropLimiter:    dropUploads.limiter(),
 		tokenLimiter:   badTokens.limiter(),
 		reportLimiter:  policyReports.limiter(),
+		oidcDenyLimit:  oidcDenials.limiter(),
+		hookTestLimit:  hookTests.limiter(),
 		inviteLimit:    inviteLookups.limiter(),
 		passkeyLimit:   passkeyLogins.limiter(),
 		ceremonyLimit:  ceremonies.limiter(),

@@ -164,10 +164,26 @@ A call is a POST of JSON:
 with `X-Fb-Event`, `X-Fb-Delivery`, `X-Fb-Timestamp` and `X-Fb-Signature:
 sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<body>` under the hook's secret
 (shown once, when it is made). Check the signature, and that the timestamp is
-recent, before acting on a call. A call is tried three times; a hook that fails
-twenty times in a row is disabled. Hooks must use https and a public address,
+recent, before acting on a call. Hooks must use https and a public address,
 except an administrator's, which may also call into the local network. Redirects
 are not followed.
+
+A receiver should answer within 5 seconds: a later answer counts as a failure,
+and a call is given up after 10. A call that failed is tried three times in all
+(not one that was answered too late, and not a test). After three failures in a
+row a hook is left alone for 30 seconds, doubling with every further failure up
+to 15 minutes: events for it are dropped meanwhile, and afterwards one call at a
+time finds out whether it works again. A hook whose deliveries fail twenty times
+in a row is disabled; delete it and add it again when the receiver works.
+
+Deliveries wait and are sent per user (up to 500 waiting, 4 calls at once and 2
+of them to one hook), so a receiver that is slow or down delays only its owner's
+events; what does not fit is dropped, and so is what waits for a hook that is
+deleted. A test can be sent six times a minute.
+When a delivery fails the hook shows the kind of failure (address not found or
+not allowed, no answer in time, no secure connection, could not connect, or the
+status the receiver answered). The error itself, which names the addresses the
+server resolved, is in the server's log, and with an administrator's own hooks.
 
 ## Development
 

@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"filebrowser/internal/httpx"
@@ -30,15 +31,22 @@ func (s *Server) handleCSPReport(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal(raw, &body) != nil || body.Report == nil {
 		return
 	}
-	field := func(k string) string {
+	// The report is about a page whose address may be a share link or an
+	// invite, so every field is logged without the tokens such addresses
+	// carry: the addresses taken apart, and the rest, where a browser puts
+	// no address but the sender may, as text. A field is cut after its
+	// tokens were hidden, so that the cut cannot leave half of one.
+	field := func(k string, redact func(string) string) string {
 		v, _ := body.Report[k].(string)
+		v = redact(v)
 		if len(v) > 300 {
-			v = v[:300]
+			v = strings.ToValidUTF8(v[:300], "")
 		}
 		return v
 	}
 	slog.Warn("content security policy violation", "host", r.Host, "ip", httpx.IP(r.Context()),
-		"directive", field("effective-directive"), "violated", field("violated-directive"),
-		"blocked", field("blocked-uri"), "document", httpx.RedactPath(field("document-uri")),
-		"source", field("source-file"), "sample", field("script-sample"), "disposition", field("disposition"))
+		"directive", field("effective-directive", httpx.RedactText), "violated", field("violated-directive", httpx.RedactText),
+		"blocked", field("blocked-uri", httpx.RedactURL), "document", field("document-uri", httpx.RedactURL),
+		"source", field("source-file", httpx.RedactURL), "sample", field("script-sample", httpx.RedactText),
+		"disposition", field("disposition", httpx.RedactText))
 }

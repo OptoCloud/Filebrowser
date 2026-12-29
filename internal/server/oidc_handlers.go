@@ -55,7 +55,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	ident, err := s.oidc.Callback(ctx, w, r)
 	if err != nil {
-		s.audit.LogUser(ctx, nil, audit.OIDCDenied, "", map[string]any{"error": err.Error()})
+		s.oidcCallbackFailed(ctx, err)
 		s.loginRedirect(w, r, "oidc_failed")
 		return
 	}
@@ -65,7 +65,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		// revoking it or disabling the user while the provider's page was
 		// open cancels the link.
 		if !s.linkSessionValid(ctx, ident) {
-			s.audit.LogUser(ctx, &ident.LinkUserID, audit.OIDCDenied, target, map[string]any{"reason": "link session ended"})
+			s.oidcDenied(ctx, &ident.LinkUserID, target, map[string]any{"reason": "link session ended"})
 			s.loginRedirect(w, r, "oidc_failed")
 			return
 		}
@@ -84,7 +84,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	// Accounts are linked by issuer + subject only, never by email.
 	user, err := s.store.UserByOIDC(ctx, ident.Issuer, ident.Subject)
 	if err != nil || user.Disabled {
-		s.audit.LogUser(ctx, nil, audit.OIDCDenied, target, map[string]any{"reason": "not linked"})
+		s.oidcDenied(ctx, nil, target, map[string]any{"reason": "not linked"})
 		s.loginRedirect(w, r, "oidc_not_linked")
 		return
 	}

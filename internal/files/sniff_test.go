@@ -88,14 +88,14 @@ func TestInspectArchive(t *testing.T) {
 	w, _ = zw.CreateRaw(&zip.FileHeader{Name: "secret.txt", Flags: 0x1, Method: zip.Store})
 	w.Write([]byte("xxxx"))
 	zw.Close()
-	a, err := InspectArchive(ctx, bytes.NewReader(zb.Bytes()), int64(zb.Len()), "application/zip", 100)
+	a, err := InspectArchive(ctx, 1, bytes.NewReader(zb.Bytes()), int64(zb.Len()), "application/zip", 100)
 	if err != nil || a.Count != 2 || a.Encrypted != "entries" || !a.Listable || !a.Entries[1].Encrypted || a.Entries[0].Encrypted {
 		t.Fatalf("zip: %+v, %v", a, err)
 	}
-	if a, _ = InspectArchive(ctx, bytes.NewReader(zb.Bytes()), int64(zb.Len()), "application/zip", 0); a.Encrypted != "entries" || len(a.Entries) != 0 {
+	if a, _ = InspectArchive(ctx, 1, bytes.NewReader(zb.Bytes()), int64(zb.Len()), "application/zip", 0); a.Encrypted != "entries" || len(a.Entries) != 0 {
 		t.Fatalf("zip summary: %+v", a)
 	}
-	if a, _ = InspectArchive(ctx, bytes.NewReader(zb.Bytes()), int64(zb.Len()), "application/zip", 1); len(a.Entries) != 1 || !a.Truncated || a.Encrypted != "entries" {
+	if a, _ = InspectArchive(ctx, 1, bytes.NewReader(zb.Bytes()), int64(zb.Len()), "application/zip", 1); len(a.Entries) != 1 || !a.Truncated || a.Encrypted != "entries" {
 		t.Fatalf("zip limit: %+v", a)
 	}
 
@@ -110,16 +110,16 @@ func TestInspectArchive(t *testing.T) {
 	lie := bytes.Clone(big.Bytes())
 	eocd := bytes.LastIndex(lie, []byte("PK\x05\x06"))
 	binary.LittleEndian.PutUint32(lie[eocd+12:], 51) // one header: 46 + len("f1999")
-	if a, err = InspectArchive(ctx, bytes.NewReader(lie), int64(len(lie)), "application/zip", 100); err != nil || a.Count != 1 {
+	if a, err = InspectArchive(ctx, 1, bytes.NewReader(lie), int64(len(lie)), "application/zip", 100); err != nil || a.Count != 1 {
 		t.Fatalf("understated zip directory: %+v, %v", a, err)
 	}
 	binary.LittleEndian.PutUint32(lie[eocd+12:], 40)
-	if _, err = InspectArchive(ctx, bytes.NewReader(lie), int64(len(lie)), "application/zip", 100); err == nil {
+	if _, err = InspectArchive(ctx, 1, bytes.NewReader(lie), int64(len(lie)), "application/zip", 100); err == nil {
 		t.Fatal("a directory that does not start at a header was read")
 	}
 	// Data in front of the archive, as a self-extractor has.
 	sfx := append(bytes.Repeat([]byte{0}, 300), zb.Bytes()...)
-	if a, err = InspectArchive(ctx, bytes.NewReader(sfx), int64(len(sfx)), "application/zip", 100); err != nil || a.Count != 2 || a.Entries[0].Name != "dir/a.txt" {
+	if a, err = InspectArchive(ctx, 1, bytes.NewReader(sfx), int64(len(sfx)), "application/zip", 100); err != nil || a.Count != 2 || a.Entries[0].Name != "dir/a.txt" {
 		t.Fatalf("prefixed zip: %+v, %v", a, err)
 	}
 
@@ -133,7 +133,7 @@ func TestInspectArchive(t *testing.T) {
 	if Sniff(tb.Bytes()) != "application/gzip" {
 		t.Fatal("gzip not recognised")
 	}
-	a, err = InspectArchive(ctx, bytes.NewReader(tb.Bytes()), int64(tb.Len()), "application/gzip", 100)
+	a, err = InspectArchive(ctx, 1, bytes.NewReader(tb.Bytes()), int64(tb.Len()), "application/gzip", 100)
 	if err != nil || a.Format != "tar.gz" || a.Count != 1 || a.Entries[0].Name != "x/y.txt" || a.Entries[0].Size != 3 {
 		t.Fatalf("tar.gz: %+v, %v", a, err)
 	}
@@ -157,16 +157,16 @@ func TestInspectArchive(t *testing.T) {
 	tw.Close()
 	gz.Close()
 	rd := func() *bytes.Reader { return bytes.NewReader(ub.Bytes()) }
-	a, err = InspectArchive(ctx, rd(), int64(ub.Len()), "application/gzip", 100)
+	a, err = InspectArchive(ctx, 1, rd(), int64(ub.Len()), "application/gzip", 100)
 	if err != nil || a.Format != "unitypackage" || a.Count != 2 || len(a.Entries) != 2 || a.Truncated ||
 		a.Entries[0].Name != "Assets/Models" || !a.Entries[0].IsDir ||
 		a.Entries[1].Name != "Assets/Models/ship.fbx" || a.Entries[1].Size != 10 || a.Entries[1].IsDir {
 		t.Fatalf("unitypackage: %+v, %v", a, err)
 	}
-	if a, _ = InspectArchive(ctx, rd(), int64(ub.Len()), "application/gzip", 0); a.Format != "unitypackage" {
+	if a, _ = InspectArchive(ctx, 1, rd(), int64(ub.Len()), "application/gzip", 0); a.Format != "unitypackage" {
 		t.Fatalf("unitypackage summary: %+v", a)
 	}
-	if a, _ = InspectArchive(ctx, rd(), int64(ub.Len()), "application/gzip", 1); len(a.Entries) != 1 || !a.Truncated || a.Format != "unitypackage" {
+	if a, _ = InspectArchive(ctx, 1, rd(), int64(ub.Len()), "application/gzip", 1); len(a.Entries) != 1 || !a.Truncated || a.Format != "unitypackage" {
 		t.Fatalf("unitypackage limit: %+v", a)
 	}
 
@@ -175,21 +175,21 @@ func TestInspectArchive(t *testing.T) {
 	gz = gzip.NewWriter(&pb)
 	gz.Write(bytes.Repeat([]byte("plain text, not a tar\n"), 100))
 	gz.Close()
-	if _, err := InspectArchive(ctx, bytes.NewReader(pb.Bytes()), int64(pb.Len()), "application/gzip", 100); err == nil {
+	if _, err := InspectArchive(ctx, 1, bytes.NewReader(pb.Bytes()), int64(pb.Len()), "application/gzip", 100); err == nil {
 		t.Fatal("plain gzip listed as tar")
 	}
 
 	rar5 := func(typ byte) []byte {
 		return append([]byte("Rar!\x1a\x07\x01\x00\x00\x00\x00\x00\x0b"), typ, 0, 0, 0, 0, 0, 0, 0, 0)
 	}
-	if a, _ = InspectArchive(ctx, bytes.NewReader(rar5(4)), 22, "application/vnd.rar", 0); a.Encrypted != "headers" {
+	if a, _ = InspectArchive(ctx, 1, bytes.NewReader(rar5(4)), 22, "application/vnd.rar", 0); a.Encrypted != "headers" {
 		t.Fatalf("rar5 encrypted headers: %+v", a)
 	}
-	if a, _ = InspectArchive(ctx, bytes.NewReader(rar5(1)), 22, "application/vnd.rar", 0); a.Encrypted != "unknown" {
+	if a, _ = InspectArchive(ctx, 1, bytes.NewReader(rar5(1)), 22, "application/vnd.rar", 0); a.Encrypted != "unknown" {
 		t.Fatalf("rar5 plain: %+v", a)
 	}
 	rar4 := []byte("Rar!\x1a\x07\x00\x00\x00\x73\x80\x00\x0d\x00\x00\x00\x00\x00\x00\x00")
-	if a, _ = InspectArchive(ctx, bytes.NewReader(rar4), int64(len(rar4)), "application/vnd.rar", 0); a.Encrypted != "headers" {
+	if a, _ = InspectArchive(ctx, 1, bytes.NewReader(rar4), int64(len(rar4)), "application/vnd.rar", 0); a.Encrypted != "headers" {
 		t.Fatalf("rar4 encrypted headers: %+v", a)
 	}
 
@@ -206,7 +206,7 @@ func TestInspectArchive(t *testing.T) {
 		"\x01\x04\x06\x00\x01\x09\x10\x00\x07\x0b\x23\x03\x01\x01\x05\x00\x00": "no",
 	} {
 		b := sevenZ([]byte(hdr))
-		if a, _ = InspectArchive(ctx, bytes.NewReader(b), int64(len(b)), "application/x-7z-compressed", 0); a.Encrypted != want {
+		if a, _ = InspectArchive(ctx, 1, bytes.NewReader(b), int64(len(b)), "application/x-7z-compressed", 0); a.Encrypted != want {
 			t.Errorf("7z %q: encrypted %q, want %q", hdr, a.Encrypted, want)
 		}
 	}

@@ -122,10 +122,20 @@ internet -> Cloudflare Tunnel -> Go binary (unprivileged LXC on pve01)
 - Cache files are found by their cache key and opened through an `os.Root` on `cache_dir`. A path stored in PostgreSQL (`thumbnails.thumb_path`, `media_cache.cache_path`) is never opened, and deletes only a cache file of its kind.
 - Pure-Go decoders for JPEG/PNG/GIF thumbnails; ffmpeg only for video frames and formats like HEIC.
 - Concurrency caps for media jobs, per user and globally. Short tasks (probe, thumbnails, subtitles) share four slots, of which one user holds at most two; a share link's thumbnails count against its owner.
+- Concurrency caps for media jobs, per user and globally.
+- Archive indexes are read from the file without extracting, a few at once in all and fewer per user; a user past their share is refused at once instead of queueing in front of others.
+
+### Webhooks
+
+- Signed (HMAC-SHA256 with timestamp), https and public addresses only except for administrators, checked on the address connected to; redirects are not followed.
+- Deliveries are queued and sent per user, with bounded calls in flight per user and per hook, a deadline per attempt, retries that wait in the queue, and a circuit breaker per hook: a slow or dead receiver delays only its owner.
+- A hook's owner is shown the kind of failure only; the error, which names what the server resolved and connected to, goes to the server log and to administrators' own hooks.
 
 ### Audit and assurance
 
 - Audit log: logins, failures, OIDC links, share creation/revocation, share access, admin actions.
+- Logs hold no bearer tokens: share, signed-link and invite tokens are masked wherever an address is logged, also in browsers' policy violation reports, of which only scheme, host and path are kept.
+- A refused OIDC callback is recorded as a fixed reason, never the text of the request or the provider: a few per IP, and not at all when the request carries no login that was started here.
 - Tests: every route without a session returns 401; traversal attempts (`..`, `%2e%2e`, symlinks, absolute paths) fail.
 - CI: `go vet`, `gosec`, `govulncheck`, `semgrep`, `npm audit`; Renovate/Dependabot.
 - OWASP ZAP scan against a staging instance before public exposure.
