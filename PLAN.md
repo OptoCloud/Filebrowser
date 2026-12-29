@@ -100,8 +100,8 @@ internet -> Cloudflare Tunnel -> Go binary (unprivileged LXC on pve01)
 - Cookie: `__Host-session; HttpOnly; Secure; SameSite=Strict; Path=/`.
 - Rotate the session ID on login and privilege change. Idle and absolute timeouts. "Log out all sessions."
 - CSRF: SameSite=Strict plus `Origin` check (or CSRF token) on every state-changing request.
-- Revocation takes effect on requests already under way, not only on new ones. Who a request acts as (session or API token, account, grants) is looked up again once its body has arrived and before it has any effect: a small body is read first (30 s to arrive), an upload is checked again before the file is put in place. A zip download asks every 5 s whether its session, token, grant or share link still stands, and stops when not. A single-file download or media stream that is already being sent runs to its end.
-- No request is held open on data that does not come: 10 s for the headers, 30 s for a body, and an upload's body or a zip's reader may not stand still for more than 60 s.
+- Revocation takes effect on requests already under way, not only on new ones. Who a request acts as (session or API token, account, grants) is looked up again once its body has arrived and before it has any effect: a small body is read first (30 s to arrive), an upload is checked again before the file is put in place. A zip download rechecks access every 5 s and stops on refusal or on the third consecutive lookup failure. A single-file download or media stream that is already being sent runs to its end.
+- No request is held open on data that does not come: 10 s for the headers, 30 s for a body, and an upload's body may not stand still for more than 60 s. A paused zip download holds its connection for up to 15 minutes because an interrupted zip must restart from the beginning.
 
 ### Share links
 

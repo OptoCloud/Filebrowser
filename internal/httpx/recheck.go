@@ -37,5 +37,5 @@ func (e *Refusal) Write(w http.ResponseWriter) {
 		w.Header()[k] = v
 	}
 	w.WriteHeader(e.Status)
-	_, _ = w.Write(e.Body)
+	_, _ = w.Write(e.Body) // #nosec G705 -- the JSON answer of the server's own request gate, with its headers
 }

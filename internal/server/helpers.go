@@ -1,7 +1,9 @@
 package server
 
 import (
+	"errors"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
@@ -9,6 +11,7 @@ import (
 
 	"filebrowser/internal/files"
 	"filebrowser/internal/httpx"
+	"filebrowser/internal/shares"
 )
 
 // authorized cleans a client path and checks that the caller has want on it,
@@ -93,29 +96,26 @@ func serveOpened(w http.ResponseWriter, r *http.Request, f *os.File) {
 }
 
 const (
-	// zipRecheck is how often a zip that is being downloaded asks whether it
-	// still may be: how long one can go on after its session, token, grant or
-	// share link has ended.
-	zipRecheck = 5 * time.Second
-	// zipStallTimeout is how long a zip's reader may take nothing: the piece
-	// being written (32 KiB of a file) must be gone by then.
-	zipStallTimeout = 60 * time.Second
+	// Recheck authorization during streaming. A definite refusal ends the
+	// download immediately. Abort on the third consecutive lookup failure.
+	zipRecheck      = 5 * time.Second
+	zipRecheckTries = 3
+	// Limit how long a stopped reader holds the connection and open file.
+	// Allow long pauses because a broken zip download must restart.
+	zipStallTimeout = 15 * time.Minute
 )
 
 // serveZip streams a zip of the (authorized, real) paths. allow is consulted
 // for the targets of symlinks found inside them.
 //
-// What authorized the paths is true when the download starts, and a download
-// lasts as long as its reader makes it last. So every zipRecheck, valid says
-// whether the zip may still be made (allow is expected to follow what valid
-// finds), and a reader that takes nothing for zipStallTimeout loses the
-// connection: a zip neither outlives what it was allowed by, nor waits on
-// a reader that has stopped.
+// valid refreshes the permissions used by allow. After a blocked write,
+// the next chunk triggers a check if the interval elapsed during the pause.
 func (s *Server) serveZip(w http.ResponseWriter, r *http.Request, paths []string, allow func(real string) bool, valid func() error) {
 	httpx.UserContentHeaders(w, "application/zip", false, zipName(paths))
 	w.Header().Set("Cache-Control", "no-store")
 	out := stallWriter{w: w, rc: http.NewResponseController(w), stall: s.zipStall}
-	if err := s.files.FS.WriteZip(r.Context(), out, paths, allow, every(s.zipRecheck, valid)); err != nil {
+	still := every(s.zipRecheck, zipAuthorization(valid, zipRecheckTries))
+	if err := s.files.FS.WriteZip(r.Context(), out, paths, allow, still); err != nil {
 		// Headers are already sent; abort the connection so the client sees a failure.
 		panic(http.ErrAbortHandler)
 	}
@@ -133,6 +133,35 @@ func every(interval time.Duration, check func() error) func() error {
 		last = time.Now()
 		return err
 	}
+}
+
+// Keep the last successful authorization across transient lookup errors.
+// A successful recheck resets the consecutive failure count.
+func zipAuthorization(check func() error, tries int) func() error {
+	failed := 0
+	return func() error {
+		err := check()
+		switch {
+		case err == nil:
+			failed = 0
+			return nil
+		case zipRefused(err):
+			return err
+		}
+		if failed++; failed >= tries {
+			return err
+		}
+		slog.Warn("zip authorization recheck failed", "err", err, "failures", failed)
+		return nil
+	}
+}
+
+// Gate refusals below 500, invalid shares and lost grants are definitive.
+func zipRefused(err error) bool {
+	if no, ok := errors.AsType[*httpx.Refusal](err); ok {
+		return no.Status < http.StatusInternalServerError
+	}
+	return errors.Is(err, shares.ErrInvalid) || errors.Is(err, files.ErrForbidden)
 }
 
 // stallWriter writes a response that may take as long as it needs, but not
