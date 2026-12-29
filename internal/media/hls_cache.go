@@ -64,6 +64,38 @@ func (s *Service) trimHLS() {
 	}
 }
 
+// chargeHLS charges the new session h to userID, who had it planned, and
+// keeps the sessions charged to them within hlsUserPlan: the least recently
+// used are dropped, and planned again if they are asked for. Sessions with a
+// run stay (a user has one at a time, see startRun), as does h. Using a
+// session someone else had planned charges nothing, so nobody can have the
+// sessions of others dropped. The caller holds hlsMu.
+func (s *Service) chargeHLS(h *hlsSession, userID int64) {
+	h.user = userID
+	total := 0
+	var idle []*hlsSession
+	for _, o := range s.hls {
+		if o.user != userID {
+			continue
+		}
+		total += o.cost()
+		if o != h && o.run == nil {
+			idle = append(idle, o)
+		}
+	}
+	if total <= hlsUserPlan {
+		return
+	}
+	slices.SortFunc(idle, func(a, b *hlsSession) int { return a.lastUsed.Compare(b.lastUsed) })
+	for _, o := range idle {
+		if total <= hlsUserPlan {
+			return
+		}
+		total -= o.cost()
+		s.dropHLS(o)
+	}
+}
+
 // dropHLS forgets a session without a run and deletes its files. The caller
 // holds hlsMu.
 func (s *Service) dropHLS(h *hlsSession) {

@@ -115,12 +115,9 @@ func TestHLS(t *testing.T) {
 	} {
 		name, variant := c.name, c.variant
 		t.Run(name+"/"+variant, func(t *testing.T) {
-			pl, err := s.HLSPlaylist(ctx, 1, name, variant, "init", func(n int) string { return "seg" + strconv.Itoa(n) })
-			if err != nil {
-				t.Fatal(err)
-			}
+			pl := playlist(t, s, name, variant)
 			var durs []float64
-			for line := range strings.SplitSeq(string(pl), "\n") {
+			for line := range strings.SplitSeq(pl, "\n") {
 				if v, ok := strings.CutPrefix(line, "#EXTINF:"); ok {
 					d, _ := strconv.ParseFloat(strings.TrimSuffix(v, ","), 64)
 					durs = append(durs, d)
@@ -130,7 +127,7 @@ func TestHLS(t *testing.T) {
 			for _, d := range durs {
 				total += d
 			}
-			if len(durs) < 5 || math.Abs(total-40) > 0.5 || !strings.Contains(string(pl), "#EXT-X-ENDLIST") {
+			if len(durs) < 5 || math.Abs(total-40) > 0.5 || !strings.Contains(pl, "#EXT-X-ENDLIST") {
 				t.Fatalf("playlist:\n%s", pl)
 			}
 
@@ -222,6 +219,21 @@ func TestHLS(t *testing.T) {
 	}
 }
 
+// playlist returns the playlist of a stream as user 1 is served it.
+func playlist(t *testing.T, s *Service, name, variant string) string {
+	t.Helper()
+	pl, err := s.HLSPlaylist(context.Background(), 1, name, variant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pl.Close()
+	var b bytes.Buffer
+	if err := pl.Write(&b, "init", "seg"); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
 func firstBox(t *testing.T, b []byte, typ string) []byte {
 	t.Helper()
 	r := bytes.NewReader(b)
@@ -258,11 +270,7 @@ func TestHLSSandboxed(t *testing.T) {
 	ctx := context.Background()
 	ffmpeg(t, "-f", "lavfi", "-i", "testsrc=duration=12:size=160x120:rate=25", "-f", "lavfi", "-i", "sine=duration=12",
 		"-c:v", "libx264", "-preset", "ultrafast", "-g", "50", "-c:a", "ac3", filepath.Join(root, "v.mkv"))
-	pl, err := s.HLSPlaylist(ctx, 1, "v.mkv", "aac-a1", "init", func(n int) string { return "seg" + strconv.Itoa(n) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := strings.Count(string(pl), "#EXTINF:")
+	n := strings.Count(playlist(t, s, "v.mkv", "aac-a1"), "#EXTINF:")
 	frames := 0
 	for i := range n {
 		f, err := s.HLSSegment(ctx, 1, "v.mkv", "aac-a1", i)

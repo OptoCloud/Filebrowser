@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -13,6 +14,10 @@ import (
 	"strconv"
 	"strings"
 )
+
+// errUnplayable marks a file whose keyframes cannot be planned as live HLS
+// within maxKeyframes and maxSegments, however often it is tried.
+var errUnplayable = errors.New("not playable as live HLS")
 
 // planSegments groups keyframes into segments of about hlsTarget seconds and
 // returns their start times followed by the end of the media.
@@ -38,9 +43,31 @@ func planSegments(kf []float64, duration float64) []float64 {
 	return append(bounds, end)
 }
 
+// maxSegments bounds the segments of a session, which holds their state and
+// lists them all in its playlist: a day of video in the shortest segments
+// planSegments makes (half of hlsTarget), two days at the usual length.
+const maxSegments = 28800
+
+// planHLS is planSegments for keyframes from a file, which may describe more
+// video than can be played as one stream.
+func planHLS(kf []float64, duration float64) ([]float64, error) {
+	if len(kf) == 0 || len(kf) > maxKeyframes {
+		return nil, fmt.Errorf("%w: %w: %d keyframes", ErrConvert, errUnplayable, len(kf))
+	}
+	if math.IsNaN(duration) || math.IsInf(duration, 0) {
+		duration = 0 // the header's, and not a time: the last keyframe ends the plan
+	}
+	bounds := planSegments(kf, duration)
+	if len(bounds)-1 > maxSegments {
+		return nil, fmt.Errorf("%w: %w: more than %d segments", ErrConvert, errUnplayable, maxSegments)
+	}
+	return bounds, nil
+}
+
 // keyframes returns the keyframe times of the video stream (the nth video
-// stream), cached on disk.
-func (s *Service) keyframes(ctx context.Context, userID int64, path string, index, nth int) ([]float64, error) {
+// stream), cached on disk: at least one and no more than maxKeyframes.
+// duration is the probed duration of the file.
+func (s *Service) keyframes(ctx context.Context, userID int64, path string, index, nth int, duration float64) ([]float64, error) {
 	in, fi, err := s.open(path)
 	if err != nil {
 		return nil, err
@@ -50,13 +77,24 @@ func (s *Service) keyframes(ctx context.Context, userID int64, path string, inde
 	if err != nil {
 		return nil, err
 	}
-	var kf []float64
-	if b, err := os.ReadFile(cache); err == nil && json.Unmarshal(b, &kf) == nil && len(kf) > 0 { // #nosec G304 -- server cache path
-		cached(cache)
+	// The cached list and the index are read and parsed in this process, with
+	// megabytes in memory for a hostile file, so no more of them at a time
+	// than the short tasks. Not a job slot: the user's own stream holds theirs
+	// while it runs, and switching to another file must not be refused for it.
+	done, err := s.runner.AcquireLight(ctx)
+	if err != nil {
+		return nil, err
+	}
+	kf := readKeyframes(cache)
+	if kf != nil {
+		done()
 		return kf, nil
 	}
-	if kf, err = matroskaKeyframes(in.File, nth); err != nil || !coversDuration(kf, s.probeDuration(ctx, path)) {
-		// No (complete) index: read every packet of the video stream.
+	kf, err = matroskaKeyframes(in.File, nth)
+	done()
+	if err != nil || !coversDuration(kf, duration) {
+		// No index that can be trusted: read every packet of the video
+		// stream, which finds the real keyframes and stops at maxKeyframes.
 		release, err := s.runner.Acquire(ctx, userID)
 		if err != nil {
 			return nil, err
@@ -68,7 +106,7 @@ func (s *Service) keyframes(ctx context.Context, userID int64, path string, inde
 		}
 	}
 	if len(kf) == 0 {
-		return nil, fmt.Errorf("%w: no keyframes", ErrConvert)
+		return nil, fmt.Errorf("%w: %w: no keyframes", ErrConvert, errUnplayable)
 	}
 	if b, err := json.Marshal(kf); err == nil {
 		_ = os.WriteFile(cache, b, 0o600)
@@ -76,27 +114,55 @@ func (s *Service) keyframes(ctx context.Context, userID int64, path string, inde
 	return kf, nil
 }
 
-func (s *Service) probeDuration(ctx context.Context, path string) float64 {
-	if p, err := s.Probe(ctx, path); err == nil {
-		return p.Duration
+// maxKeyframeCache is more than the JSON of maxKeyframes timestamps takes.
+const maxKeyframeCache = 32 * maxKeyframes
+
+// readKeyframes returns a cached keyframe list, or nil. A list over
+// maxKeyframes is ignored (and then replaced): versions before the limit
+// cached the cues of any file whole.
+func readKeyframes(cache string) []float64 {
+	f, err := os.Open(cache) // #nosec G304 -- server cache path
+	if err != nil {
+		return nil
 	}
-	return 0
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || fi.Size() > maxKeyframeCache {
+		return nil
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxKeyframeCache+1))
+	if err != nil || len(b) > maxKeyframeCache {
+		return nil
+	}
+	var kf []float64
+	if json.Unmarshal(b, &kf) != nil || len(kf) == 0 || len(kf) > maxKeyframes {
+		return nil
+	}
+	cached(cache)
+	return kf
 }
 
-// coversDuration rejects cue lists that leave long stretches without a
-// keyframe (incomplete indexes), which would make huge segments.
+// coversDuration reports whether a cue list can stand for the keyframes of
+// a file of the probed duration. Cues that leave long stretches without a
+// keyframe (incomplete indexes) would make huge segments, and cues that go on
+// past the end of the file do not describe it: the playlist would list
+// segments that are never made. Without a duration neither can be told.
 func coversDuration(kf []float64, duration float64) bool {
-	if len(kf) == 0 || kf[0] > 5 {
+	if len(kf) == 0 || kf[0] > 5 || math.IsNaN(duration) || duration <= 0 {
+		return false
+	}
+	// The timestamps of a file may start after zero (by kf[0] at most), which
+	// its duration may or may not include.
+	if kf[len(kf)-1] > duration+kf[0]+1 {
 		return false
 	}
 	prev := kf[0]
-	for _, t := range append(kf[1:], duration) {
+	for _, t := range kf[1:] {
 		if t-prev > 30 {
 			return false
 		}
 		prev = t
 	}
-	return true
+	return duration-prev <= 30
 }
 
 // scanKeyframes lists the keyframe timestamps of a stream with ffprobe.
@@ -132,7 +198,7 @@ func (s *Service) scanKeyframes(ctx context.Context, path string, index int) ([]
 		if !ok || !strings.HasPrefix(flags, "K") {
 			continue
 		}
-		if t, err := strconv.ParseFloat(ts, 64); err == nil {
+		if t, err := strconv.ParseFloat(ts, 64); err == nil && !math.IsNaN(t) && !math.IsInf(t, 0) {
 			if len(kf) >= maxKeyframes {
 				tooMany = true
 				cancel()
@@ -144,7 +210,7 @@ func (s *Service) scanKeyframes(ctx context.Context, path string, index int) ([]
 	_, _ = io.Copy(io.Discard, out) // let ffprobe finish
 	err = cmd.Wait()
 	if tooMany {
-		return nil, fmt.Errorf("%w: keyframe scan: more than %d keyframes", ErrConvert, maxKeyframes)
+		return nil, fmt.Errorf("%w: %w: keyframe scan: more than %d keyframes", ErrConvert, errUnplayable, maxKeyframes)
 	}
 	if err == nil {
 		err = sc.Err()

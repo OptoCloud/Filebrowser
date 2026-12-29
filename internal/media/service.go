@@ -46,6 +46,11 @@ type Service struct {
 	hls      map[string]*hlsSession
 	hlsBytes int64 // segments on disk, all sessions
 	hlsPlans flights[*hlsSession]
+	// hlsPlanning and hlsLists bound the sessions being planned for a user
+	// and the playlists being written to them.
+	hlsPlanning, hlsLists userLimit
+	// noHLS holds the files that cannot be planned as live HLS.
+	noHLS failures
 }
 
 func NewService(cfg config.Media, st *store.Store, fsys *files.FS, filesRoot, cacheDir string) (*Service, error) {

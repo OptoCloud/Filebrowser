@@ -3,6 +3,7 @@ package media
 import (
 	"errors"
 	"io"
+	"math"
 	"slices"
 )
 
@@ -28,7 +29,41 @@ const (
 	mkvCluster        = 0x1F43B675
 )
 
-var errNoCues = errors.New("no usable cues")
+var (
+	errNoCues = errors.New("no usable cues")
+	// errTooManyCues: the index lists more keyframes than maxKeyframes.
+	errTooManyCues = errors.New("more cue points than a playable file has")
+)
+
+// The index elements are read into memory and parsed in the server process,
+// from a file its uploader controls, so each is bounded by what a real file
+// needs: far less than the element sizes the format allows.
+const (
+	mkvMaxSeekHead = 1 << 20
+	mkvMaxInfo     = 1 << 20
+	mkvMaxTracks   = 4 << 20 // holds the codec private data of every track
+	// mkvMaxCues fits maxKeyframes cue points at their usual 30 bytes or so,
+	// with room for the cues of other tracks.
+	mkvMaxCues = 16 << 20
+	// mkvMaxTimestampScale is a timestamp unit of one second; real files use
+	// a millisecond or less. A larger one makes the cue times meaningless.
+	mkvMaxTimestampScale = 1_000_000_000
+)
+
+// mkvLimit is the largest payload read for an index element.
+func mkvLimit(id uint32) int64 {
+	switch id {
+	case mkvSeekHead:
+		return mkvMaxSeekHead
+	case mkvInfo:
+		return mkvMaxInfo
+	case mkvTracks:
+		return mkvMaxTracks
+	case mkvCues:
+		return mkvMaxCues
+	}
+	return 0
+}
 
 type ebmlElem struct {
 	id         uint32
@@ -130,7 +165,8 @@ func readPayload(r io.ReaderAt, e ebmlElem, limit int64) ([]byte, error) {
 // matroskaKeyframes returns the cue times in seconds of the nth video track
 // (counting video tracks only, from 0). Muxers write a cue for the video
 // keyframes, so these are keyframe timestamps, read without scanning the
-// file. It fails when the file has no cues for that track.
+// file. It fails when the file has no cues for that track, or more of them
+// than maxKeyframes (errTooManyCues).
 func matroskaKeyframes(r io.ReaderAt, nthVideo int) ([]float64, error) {
 	head, err := ebmlHeader(r, 0)
 	if err != nil || head.id != mkvEBML || head.size < 0 {
@@ -142,6 +178,7 @@ func matroskaKeyframes(r io.ReaderAt, nthVideo int) ([]float64, error) {
 	}
 	found := map[uint32][]byte{}
 	positions := map[uint32]int64{}
+	seekHead := false
 	// Top-level elements up to the first cluster, then the rest via SeekHead.
 	off := seg.data
 	for range 64 {
@@ -150,15 +187,22 @@ func matroskaKeyframes(r io.ReaderAt, nthVideo int) ([]float64, error) {
 			break
 		}
 		switch e.id {
-		case mkvSeekHead, mkvInfo, mkvTracks, mkvCues:
+		case mkvInfo, mkvTracks, mkvCues:
 			if _, ok := found[e.id]; !ok {
-				if found[e.id], err = readPayload(r, e, 64<<20); err != nil {
+				if found[e.id], err = readPayload(r, e, mkvLimit(e.id)); err != nil {
 					return nil, errNoCues
 				}
 			}
-		}
-		if e.id == mkvSeekHead {
-			ebmlChildren(found[mkvSeekHead], func(id uint32, p []byte) {
+		case mkvSeekHead:
+			if seekHead {
+				break // the first one lists the index elements
+			}
+			seekHead = true
+			b, err := readPayload(r, e, mkvLimit(e.id))
+			if err != nil {
+				return nil, errNoCues
+			}
+			ebmlChildren(b, func(id uint32, p []byte) {
 				if id != mkvSeek {
 					return
 				}
@@ -174,8 +218,13 @@ func matroskaKeyframes(r io.ReaderAt, nthVideo int) ([]float64, error) {
 						pos = int64(ebmlUint(p)) // #nosec G115 -- bounded by the ReadAt below
 					}
 				})
-				if _, ok := positions[target]; !ok && pos >= 0 {
-					positions[target] = pos
+				// Only the elements read below are kept: the list is as
+				// long as its writer likes.
+				switch target {
+				case mkvInfo, mkvTracks, mkvCues:
+					if _, ok := positions[target]; !ok && pos >= 0 {
+						positions[target] = pos
+					}
 				}
 			})
 		}
@@ -186,14 +235,14 @@ func matroskaKeyframes(r io.ReaderAt, nthVideo int) ([]float64, error) {
 			continue
 		}
 		pos, ok := positions[id]
-		if !ok {
+		if !ok || pos > math.MaxInt64-seg.data {
 			return nil, errNoCues
 		}
 		e, err := ebmlHeader(r, seg.data+pos)
 		if err != nil || e.id != id {
 			return nil, errNoCues
 		}
-		if found[id], err = readPayload(r, e, 64<<20); err != nil {
+		if found[id], err = readPayload(r, e, mkvLimit(id)); err != nil {
 			return nil, errNoCues
 		}
 	}
@@ -206,6 +255,9 @@ func matroskaKeyframes(r io.ReaderAt, nthVideo int) ([]float64, error) {
 			}
 		}
 	})
+	if scale > mkvMaxTimestampScale {
+		return nil, errNoCues
+	}
 	track, n := uint64(0), 0
 	ebmlChildren(found[mkvTracks], func(id uint32, p []byte) {
 		if id != mkvTrackEntry || track != 0 {
@@ -231,8 +283,9 @@ func matroskaKeyframes(r io.ReaderAt, nthVideo int) ([]float64, error) {
 		return nil, errNoCues
 	}
 	var times []float64
+	tooMany := false
 	ebmlChildren(found[mkvCues], func(id uint32, p []byte) {
-		if id != mkvCuePoint {
+		if id != mkvCuePoint || tooMany {
 			return
 		}
 		var t uint64
@@ -250,9 +303,16 @@ func matroskaKeyframes(r io.ReaderAt, nthVideo int) ([]float64, error) {
 			}
 		})
 		if ours {
+			if len(times) >= maxKeyframes {
+				tooMany = true
+				return
+			}
 			times = append(times, float64(t)*float64(scale)/1e9)
 		}
 	})
+	if tooMany {
+		return nil, errTooManyCues
+	}
 	if len(times) == 0 {
 		return nil, errNoCues
 	}

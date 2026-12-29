@@ -127,21 +127,20 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	variant := q.Get("variant")
-	base := url.Values{"path": {q.Get("path")}, "variant": {variant}}
-	seg := func(n int) string {
-		v := url.Values{"path": base["path"], "variant": base["variant"], "n": {strconv.Itoa(n)}}
-		return "segment?" + v.Encode()
-	}
-	pl, err := s.media.HLSPlaylist(r.Context(), id.User.ID, p, variant, "init?"+base.Encode(), seg)
+	pl, err := s.media.HLSPlaylist(r.Context(), id.User.ID, p, variant)
 	if err != nil {
 		mediaError(w, r, err)
 		return
 	}
+	defer pl.Close()
+	base := url.Values{"path": {q.Get("path")}, "variant": {variant}}.Encode()
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(pl) // #nosec G705 -- an HLS playlist, not HTML: nosniff and a sandbox CSP
+	// Written as it is made (see media.HLSPlaylist); an error is the client
+	// leaving. An HLS playlist, not HTML: nosniff and a sandbox CSP.
+	_ = pl.Write(w, "init?"+base, "segment?"+base+"&n=")
 }
 
 func (s *Server) handleHLSInit(w http.ResponseWriter, r *http.Request) {
