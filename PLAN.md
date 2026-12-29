@@ -213,6 +213,8 @@ deploy/                 LXC install/update scripts, systemd units, Docker compos
 
 Targets: Proxmox LXC (primary), Docker and Windows; see deploy/README.md. All three run the same binary, sandbox ffmpeg (bubblewrap on Linux, AppContainer + Job Object on Windows) and update with verification, a database backup, a health check and automatic rollback.
 
+A release's version is signed with its files, and is the version reviewed into the tree (`.github/VERSION`), not only the name of the tag: the release workflow refuses a tag that names another version, so an old commit cannot be published again as a newer release.
+
 - Unprivileged LXC, Debian 13 "trixie" (current stable, supported to 2030), running the binary as a dedicated user via systemd (hardened unit: `ProtectSystem=strict`, `NoNewPrivileges`, etc.). Updates via `filebrowser-update` and unattended-upgrades.
 - Bind-mount only the share dataset(s), read-only where possible. Separate datasets for app data, thumbnail cache and media cache.
 - ZFS quotas on upload and cache datasets. Regular snapshots of data datasets.

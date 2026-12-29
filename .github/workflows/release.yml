@@ -1,8 +1,9 @@
 name: release
 
-# Push a tag like v1.2.3 on master to publish a release: every check in ci.yml, then the
-# binaries, signed, attested and published, then the image, attested by digest. The updaters
-# (deploy/lxc/filebrowser-update, deploy/windows/update.ps1) install the newest release.
+# Push a tag like v1.2.3 on a master commit whose .github/VERSION says v1.2.3 to publish a
+# release: every check in ci.yml, then the binaries, signed, attested and published, then the
+# image, attested by digest. The updaters (deploy/lxc/filebrowser-update,
+# deploy/windows/update.ps1) install the newest release.
 # The deployment repository can subscribe to published releases.
 #
 # The work is split by what each job is trusted with. Whatever runs third-party build code
@@ -37,7 +38,16 @@ jobs:
           persist-credentials: false
       # Only accept a semantic version for a release: the updaters compare versions and take
       # nothing else. Only reviewed code deploys: a tag on a commit master does not contain is
-      # refused. This runs before any code from the tree does.
+      # refused.
+      #
+      # And a commit is released as the version that was reviewed into it (.github/VERSION),
+      # never as another. Everything below takes the version from the tag's name, and a tag
+      # is only a name: without this, whoever can push a tag (no signing key needed) could put
+      # v1.0.2 on the commit of v1.0.0 and have that old code built, signed and published as
+      # v1.0.2, which every updater would install as an update. Checking against the tags and
+      # releases that exist would not do: the same person can delete those.
+      #
+      # This runs before any code from the tree does.
       - name: Check the tag
         env:
           TAG: ${{ github.ref_name }}
@@ -45,6 +55,8 @@ jobs:
           part='(0|[1-9][0-9]{0,8})'
           [[ "$TAG" =~ ^v$part\.$part\.$part$ ]] || { echo "tag must be vMAJOR.MINOR.PATCH, got $TAG"; exit 1; }
           git merge-base --is-ancestor "$GITHUB_SHA" origin/master || { echo "$TAG is not on master"; exit 1; }
+          reviewed=$(tr -d '\r\n' < .github/VERSION) || { echo "this tree has no .github/VERSION"; exit 1; }
+          [ "$reviewed" = "$TAG" ] || { echo "this tree is version $reviewed (.github/VERSION), not $TAG"; exit 1; }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: web/.nvmrc
@@ -97,9 +109,9 @@ jobs:
 
   publish:
     # The only job with the signing key and with write access to the repository. It checks
-    # out nothing and runs no build tool. Protect the "release" environment with required
-    # reviewers, and keep RELEASE_SSH_KEY as a secret of that environment, to have a person
-    # approve each release before the key is used.
+    # out nothing and runs no build tool. The "release" environment is to have required
+    # reviewers and to hold RELEASE_SSH_KEY as its own secret, so that a person approves each
+    # release before the key is used (deploy/README.md, "Releases").
     needs: build
     runs-on: ubuntu-latest
     environment: release

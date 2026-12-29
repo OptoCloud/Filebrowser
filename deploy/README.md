@@ -19,7 +19,11 @@ built with Node 26 LTS (build time only; Node is not needed at runtime).
 
 ## Releases
 
-Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which publishes:
+To cut a release, set `.github/VERSION` to `vX.Y.Z` in the last reviewed commit
+on master before the release, then tag that commit `vX.Y.Z`. CI checks the
+version format. The release workflow checks that the tag matches the file.
+
+Pushing the tag runs `.github/workflows/release.yml`, which publishes:
 
 - `filebrowser-linux-amd64`, `filebrowser-linux-arm64`, `filebrowser-windows-amd64.exe`
 - `deploy.tar.gz` (this directory, with `release_signers` and `VERSION` added)
@@ -39,10 +43,16 @@ The workflow is split by what each job is trusted with:
 - `image` builds and pushes the image; `image-attest` signs the pushed digest
   with the workflow's identity and only then moves `latest` to it.
 
-`publish` runs in the `release` environment, which GitHub creates on the first
-run. To have a person approve each release before the key is used, add required
-reviewers to that environment (Settings > Environments) and store
-`RELEASE_SSH_KEY` as a secret of the environment instead of the repository.
+Before pushing the first tag, configure these required repository settings.
+The workflow cannot set them itself.
+
+- A tag ruleset (Settings > Rules > Rulesets, target tags `v*`) that restricts
+  creating, updating and deleting those tags to the people who release.
+- A `release` environment (Settings > Environments) limited to tags `v*.*.*`
+  with required reviewers. Before approving, check that the tag points to the
+  reviewed release commit and that its workflow checks the version.
+- Store `RELEASE_SSH_KEY` only as a secret of that environment. Remove any
+  repository-level copy so access to the key requires environment approval.
 
 Both updaters require signed checksums and an installed trust file. Configure
 an unencrypted SSH signing key in the release secret before tagging. Verify
@@ -79,6 +89,14 @@ tag. Therefore:
 - `SHA256SUMS` ends with the line `# filebrowser-release vX.Y.Z`, so the
   signature covers the version. The updaters require the signed version, the
   release tag and the binary's own `version` to be the same.
+- A commit is released only under the version reviewed into it
+  (`.github/VERSION`, checked against the tag before anything is built). The
+  version that gets signed comes from the tag's name, and a tag can be put on
+  any commit: without this check a new, higher tag on an old master commit
+  would have that old code built, signed and published as an update. With it,
+  an old commit can only be released as the version it always was, which no
+  host that runs something newer installs. Tags and releases are not what this
+  rests on, because whoever can create a tag can also delete one.
 - The updaters install nothing older than the installed version. A "latest"
   that is older is reported and ignored.
 - A first install takes nothing older than its own `deploy.tar.gz`
@@ -102,7 +120,13 @@ backup taken before that update if the older release does not start.
 What these checks cannot see is a release being withheld: someone who can edit
 the repository's releases can still keep "latest" at a release that is newer
 than the installed one but not the newest. `filebrowser-update --check` shows
-which release a host would take.
+which release a host would take. And every commit between two changes of
+`.github/VERSION` can be released under the same version: someone who can push
+tags and delete a release could publish version X again from another commit
+that names X, earlier or later than the one that was released. A host that has
+X takes that for no update; one that is still below X gets reviewed code that
+is newer than what it runs. The tag ruleset and the environment's reviewers
+(see [Releases](#releases)) are what stops this.
 
 Upgrading from v0.8.4 or older: the old updaters install a newer release as
 before (to them the version line is a comment). On LXC the new updater arrives

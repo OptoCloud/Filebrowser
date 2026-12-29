@@ -47,6 +47,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Catch a malformed version before the release is tagged.
+      - name: Check the version this tree is released as
+        run: |
+          part='(0|[1-9][0-9]{0,8})'
+          version=$(tr -d '\r\n' < .github/VERSION)
+          [[ "$version" =~ ^v$part\.$part\.$part$ ]] || { echo ".github/VERSION must be vMAJOR.MINOR.PATCH, got $version"; exit 1; }
       - name: Exercise the shipped Docker sandbox and health check
         run: bash .github/ci/docker-test.sh
       - name: Exercise the LXC updater's release checks on Debian 13
