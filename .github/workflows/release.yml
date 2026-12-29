@@ -1,8 +1,13 @@
 name: release
 
 # Push a tag like v1.2.3 on master to publish a release: every check in ci.yml, then the
-# binaries, attested and published, then the image. The LXC updater (deploy/lxc/filebrowser-update)
-# installs the newest release. The deployment repository can subscribe to published releases.
+# binaries, signed, attested and published, then the image, attested by digest. The updaters
+# (deploy/lxc/filebrowser-update, deploy/windows/update.ps1) install the newest release.
+# The deployment repository can subscribe to published releases.
+#
+# The work is split by what each job is trusted with. Whatever runs third-party build code
+# (npm packages, Go modules, the Dockerfile) holds no signing key, no id-token and no write
+# access to the repository. What signs runs none of it and takes the built files by digest.
 on:
   push:
     tags: ["v*.*.*"]
@@ -18,24 +23,27 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
-  release:
+  build:
     needs: ci
     runs-on: ubuntu-latest
     permissions:
-      contents: write # create the release
-      id-token: write # the attestation's signing certificate
-      attestations: write
+      contents: read
+    outputs:
+      sha256: ${{ steps.digests.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      # Only accept a semantic version for a release.
-      # Only reviewed code deploys: a tag on a commit master does not contain is refused.
+          persist-credentials: false
+      # Only accept a semantic version for a release: the updaters compare versions and take
+      # nothing else. Only reviewed code deploys: a tag on a commit master does not contain is
+      # refused. This runs before any code from the tree does.
       - name: Check the tag
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be vMAJOR.MINOR.PATCH, got $TAG"; exit 1; }
+          part='(0|[1-9][0-9]{0,8})'
+          [[ "$TAG" =~ ^v$part\.$part\.$part$ ]] || { echo "tag must be vMAJOR.MINOR.PATCH, got $TAG"; exit 1; }
           git merge-base --is-ancestor "$GITHUB_SHA" origin/master || { echo "$TAG is not on master"; exit 1; }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -50,16 +58,6 @@ jobs:
           ../.github/ci/install-pnpm.sh package.json
           pnpm install --frozen-lockfile
           pnpm run build
-      - name: Bundle the release verification key
-        env:
-          RELEASE_SSH_KEY: ${{ secrets.RELEASE_SSH_KEY }}
-        run: |
-          : "${RELEASE_SSH_KEY:?Configure RELEASE_SSH_KEY before publishing}"
-          umask 077
-          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
-          printf '%s\n' "$RELEASE_SSH_KEY" > "$RUNNER_TEMP/key"
-          public=$(ssh-keygen -y -P '' -f "$RUNNER_TEMP/key")
-          printf 'filebrowser-release namespaces="filebrowser-release" %s\n' "$public" > deploy/release_signers
       - name: Build binaries
         env:
           VERSION: ${{ github.ref_name }}
@@ -71,47 +69,186 @@ jobs:
           done
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
             -ldflags="-s -w -X main.version=$VERSION" -o dist/filebrowser-windows-amd64.exe ./cmd/filebrowser
-          tar -czf dist/deploy.tar.gz deploy
-          (cd dist && sha256sum filebrowser-* deploy.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          # The publish job completes this archive with release_signers and VERSION. Installers
+          # unpack it as root, so no file in it is left belonging to the runner's uid.
+          tar --exclude=deploy/release_signers --exclude=deploy/VERSION \
+            --owner=0 --group=0 --numeric-owner -cf dist/deploy.tar deploy
+      # The digests reach the publish job as a job output, not through artifact storage, so
+      # it signs these files or nothing.
+      - name: Record what was built
+        id: digests
+        working-directory: dist
+        run: |
+          {
+            echo 'sha256<<EOF'
+            sha256sum filebrowser-linux-amd64 filebrowser-linux-arm64 filebrowser-windows-amd64.exe deploy.tar
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-build
+          path: |
+            dist/filebrowser-linux-amd64
+            dist/filebrowser-linux-arm64
+            dist/filebrowser-windows-amd64.exe
+            dist/deploy.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    # The only job with the signing key and with write access to the repository. It checks
+    # out nothing and runs no build tool. Protect the "release" environment with required
+    # reviewers, and keep RELEASE_SSH_KEY as a secret of that environment, to have a person
+    # approve each release before the key is used.
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write # create the release
+      id-token: write # the attestation's signing certificate
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-build
+          path: dist
+      - name: Check the files against the build job's digests
+        working-directory: dist
+        env:
+          BUILT: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          for f in filebrowser-linux-amd64 filebrowser-linux-arm64 filebrowser-windows-amd64.exe deploy.tar; do
+            want=$(awk -v f="$f" '$2 == f { print $1 }' <<<"$BUILT")
+            [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { echo "the build job recorded no digest for $f"; exit 1; }
+            got=$(sha256sum "$f")
+            [ "${got%% *}" = "$want" ] || { echo "$f is not the file the build job produced"; exit 1; }
+          done
+      - name: Add the verification key and sign
+        working-directory: dist
+        env:
+          RELEASE_SSH_KEY: ${{ secrets.RELEASE_SSH_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          : "${RELEASE_SSH_KEY:?Configure RELEASE_SSH_KEY before publishing}"
+          # The version is about to be signed: hold it to the form the updaters compare.
+          part='(0|[1-9][0-9]{0,8})'
+          [[ "$TAG" =~ ^v$part\.$part\.$part$ ]] || { echo "tag must be vMAJOR.MINOR.PATCH, got $TAG"; exit 1; }
+          key=$RUNNER_TEMP/key
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$RELEASE_SSH_KEY" > "$key")
+          public=$(ssh-keygen -y -P '' -f "$key")
+
+          # What an installer trusts in deploy.tar.gz is written here, last, so it replaces
+          # anything of the same name: the key releases are checked against, and the version
+          # no install from this archive goes below.
+          members=$(tar -tf deploy.tar)
+          if grep -qxE '(\./)?deploy/(release_signers|VERSION)' <<<"$members"; then
+            echo "deploy.tar from the build job already holds release_signers or VERSION"
+            exit 1
+          fi
+          add=$RUNNER_TEMP/add
+          mkdir -p "$add/deploy"
+          printf 'filebrowser-release namespaces="filebrowser-release" %s\n' "$public" > "$add/deploy/release_signers"
+          printf '%s\n' "$TAG" > "$add/deploy/VERSION"
+          tar -C "$add" --mode=0644 --owner=0 --group=0 --numeric-owner \
+            -rf deploy.tar deploy/release_signers deploy/VERSION
+          gzip -n deploy.tar
+
+          sha256sum filebrowser-linux-amd64 filebrowser-linux-arm64 filebrowser-windows-amd64.exe deploy.tar.gz > SHA256SUMS
+          # Ties the checksums to this release. Without it the complete files of any older
+          # release would stay a validly signed "update" for ever. The updaters read this line
+          # (.github/ci/update-test.sh and windows-update.ps1 hold them to it).
+          printf '# filebrowser-release %s\n' "$TAG" >> SHA256SUMS
+          cat SHA256SUMS
+          ssh-keygen -Y sign -f "$key" -n filebrowser-release SHA256SUMS
+          ssh-keygen -Y verify -f "$add/deploy/release_signers" -I filebrowser-release -n filebrowser-release \
+            -s SHA256SUMS.sig < SHA256SUMS
       # Proves each file came from this workflow at this tag. A receiver can verify
       # it before pinning anything, so a file uploaded to the release by hand is never deployed.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/filebrowser-*
+            dist/filebrowser-linux-amd64
+            dist/filebrowser-linux-arm64
+            dist/filebrowser-windows-amd64.exe
             dist/deploy.tar.gz
-      - name: Sign checksums
-        env:
-          RELEASE_SSH_KEY: ${{ secrets.RELEASE_SSH_KEY }}
-        run: |
-          umask 077
-          printf '%s\n' "$RELEASE_SSH_KEY" > "$RUNNER_TEMP/key"
-          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
-          ssh-keygen -Y sign -f "$RUNNER_TEMP/key" -n filebrowser-release dist/SHA256SUMS
-          ssh-keygen -Y verify -f deploy/release_signers -I filebrowser-release -n filebrowser-release -s dist/SHA256SUMS.sig < dist/SHA256SUMS
       - name: Publish
+        working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --verify-tag --generate-notes dist/*
+        run: |
+          gh release create "$TAG" --verify-tag --generate-notes \
+            filebrowser-linux-amd64 filebrowser-linux-arm64 filebrowser-windows-amd64.exe \
+            deploy.tar.gz SHA256SUMS SHA256SUMS.sig
 
   image:
-    # Docker image (Debian 13 slim) for linux/amd64 and linux/arm64, only once the release is out.
-    needs: release
+    # Docker image (Debian 13 slim) for linux/amd64 and linux/arm64, only once the release is
+    # out. It is pushed under its version only: image-attest moves "latest".
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - name: Build and push
+        id: push
         env:
           VERSION: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx create --use
           docker buildx build --platform linux/amd64,linux/arm64 --build-arg VERSION="$VERSION" \
-            -t "$IMAGE:$VERSION" -t "$IMAGE:latest" --push .
+            -t "$IMAGE:$VERSION" --metadata-file "$RUNNER_TEMP/image.json" --push .
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/image.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "the build reported no image digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  image-attest:
+    # Signs the pushed digest with this workflow's identity (Sigstore, no long-lived key), so
+    # a Docker host can check an image as the other targets check SHA256SUMS. A job of its
+    # own: the Dockerfile's build code never runs beside the id-token permission.
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # the attestation's signing certificate
+      attestations: write
+      artifact-metadata: write # the attest action's record of where the image is stored
+      packages: write # keep the attestation beside the image, and move "latest"
+    steps:
+      - name: Check the digest and log in to the registry
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "the image job reported no digest"; exit 1; }
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ needs.image.outputs.digest }}
+          push-to-registry: true
+      # "latest" only ever names a digest that has its attestation.
+      - name: Point latest at the attested image
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          echo "\`$IMAGE:$VERSION@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"

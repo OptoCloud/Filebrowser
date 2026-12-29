@@ -1,7 +1,8 @@
-# syntax=docker/dockerfile:1
 # Multi-arch image on Debian 13 (trixie) slim. Build stages run natively and
 # cross-compile; only the runtime stage runs for the target platform.
-# Base images are pinned by digest; Dependabot moves the pins.
+# Base images are pinned by digest; Dependabot moves the pins. There is no
+# syntax directive on purpose: it would fetch an unpinned Dockerfile frontend
+# for every build, and BuildKit's built-in one covers everything used here.
 
 FROM --platform=$BUILDPLATFORM node:26-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS web
 WORKDIR /src/web

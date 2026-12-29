@@ -10,7 +10,7 @@ in a sandbox; the server refuses to start if the sandbox does not work).
 | PostgreSQL | 17 (Debian), peer auth over the local socket | `postgres:17-trixie` | 17 (EDB installer) |
 | ffmpeg sandbox | bubblewrap | bubblewrap (seccomp profile in `docker/`) | AppContainer + Job Object |
 | Process manager | systemd (hardened unit) | Docker (built-in init reaps sandbox processes) | Windows service, virtual account |
-| App updates | `filebrowser-update` | `docker compose pull` | `update.ps1` |
+| App updates | `filebrowser-update` | verified, pinned image + `docker compose pull` | `update.ps1` |
 | OS updates | unattended-upgrades | rebuild/pull the image | Windows Update |
 
 Version policy: Debian 13 is the current Debian stable, supported until mid-2030
@@ -22,9 +22,27 @@ built with Node 26 LTS (build time only; Node is not needed at runtime).
 Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which publishes:
 
 - `filebrowser-linux-amd64`, `filebrowser-linux-arm64`, `filebrowser-windows-amd64.exe`
-- `deploy.tar.gz` (this directory) and `SHA256SUMS`
-- `SHA256SUMS.sig` (required, signed with the `RELEASE_SSH_KEY` repository secret)
-- `ghcr.io/optocloud/filebrowser:vX.Y.Z` and `:latest` (amd64 and arm64)
+- `deploy.tar.gz` (this directory, with `release_signers` and `VERSION` added)
+  and `SHA256SUMS`
+- `SHA256SUMS.sig` (required, signed with the `RELEASE_SSH_KEY` secret)
+- `ghcr.io/optocloud/filebrowser:vX.Y.Z` and `:latest` (amd64 and arm64), with
+  a build provenance attestation for the image digest (see [Docker](#2-docker))
+
+The workflow is split by what each job is trusted with:
+
+- `build` runs the third-party build code (npm packages, Go modules) with a
+  read-only token and no secret, and hands its files on with their SHA-256.
+- `publish` is the only job with the signing key and with write access. It
+  checks out nothing and runs no build tool: it checks the files against the
+  build's digests, adds `release_signers` (the public half of the key) and
+  `VERSION` to `deploy.tar.gz`, signs `SHA256SUMS`, attests and publishes.
+- `image` builds and pushes the image; `image-attest` signs the pushed digest
+  with the workflow's identity and only then moves `latest` to it.
+
+`publish` runs in the `release` environment, which GitHub creates on the first
+run. To have a person approve each release before the key is used, add required
+reviewers to that environment (Settings > Environments) and store
+`RELEASE_SSH_KEY` as a secret of the environment instead of the repository.
 
 Both updaters require signed checksums and an installed trust file. Configure
 an unencrypted SSH signing key in the release secret before tagging. Verify
@@ -50,6 +68,46 @@ A config that leaves out `media.memory_limit_mb` now gets 4096 MB per ffmpeg run
 so in its log at startup. With `sandbox = "bwrap"` the sandbox's seccomp filter
 is required: the release binaries (amd64, arm64) have it, a binary built for
 another architecture does not start until `media.seccomp = false` is set.
+
+### Versions and rollback
+
+A signed release stays validly signed for ever, so the signature alone would let
+anyone who can edit the repository's releases, without the key, move hosts back
+to an old release: by marking it "latest", or by uploading its files under a new
+tag. Therefore:
+
+- `SHA256SUMS` ends with the line `# filebrowser-release vX.Y.Z`, so the
+  signature covers the version. The updaters require the signed version, the
+  release tag and the binary's own `version` to be the same.
+- The updaters install nothing older than the installed version. A "latest"
+  that is older is reported and ignored.
+- A first install takes nothing older than its own `deploy.tar.gz`
+  (`deploy/VERSION`, passed on as `--min-version` / `-MinVersion`).
+
+Going back on purpose stays possible:
+
+| | LXC | Windows |
+|---|---|---|
+| to the version installed before | `filebrowser-update --rollback` | `update.ps1 -Rollback` |
+| to a named older release | `filebrowser-update --version vX.Y.Z --allow-downgrade` | `update.ps1 -Version vX.Y.Z -AllowDowngrade` |
+| to downloaded files | `filebrowser-update --from DIR --allow-downgrade` | `update.ps1 -From DIR -AllowDowngrade` |
+
+`--allow-downgrade` is never the default and the timer never uses it. It is also
+needed for the releases up to v0.8.4, whose `SHA256SUMS` names no version; their
+binary's `version` is then what is compared. On LXC a downgrade keeps the newer
+`filebrowser-update` in place, so the next update is checked again. An older
+binary does not know a schema that a newer one migrated: restore the database
+backup taken before that update if the older release does not start.
+
+What these checks cannot see is a release being withheld: someone who can edit
+the repository's releases can still keep "latest" at a release that is newer
+than the installed one but not the newest. `filebrowser-update --check` shows
+which release a host would take.
+
+Upgrading from v0.8.4 or older: the old updaters install a newer release as
+before (to them the version line is a comment). On LXC the new updater arrives
+with that release. On Windows copy `update.ps1` and `trust.ps1` from the new
+`deploy.tar.gz` yourself, as below; until then that host has no version check.
 
 While the repository is private, the updaters need a read-only GitHub token
 (fine-grained, *Contents: read* on this repository). Docker hosts need
@@ -91,8 +149,9 @@ FB_APP_ORIGIN=https://files.example.com FB_SHARE_ORIGIN=https://share.example.co
   Jellyfin repository instead) and unattended-upgrades;
 - creates the `filebrowser` user, the database (peer authentication) and
   `/etc/filebrowser/{filebrowser.toml,env,update.env}`;
-- installs the latest release with `filebrowser-update`, the hardened systemd
-  unit and a daily update timer, then starts the service and checks its health.
+- installs the latest release with `filebrowser-update` (never one older than
+  the `deploy.tar.gz` it was run from), the hardened systemd unit and a daily
+  update timer, then starts the service and checks its health.
 
 Offline: download the release files into a directory and pass `--from DIR`.
 
@@ -105,7 +164,9 @@ runuser -u filebrowser -- env $(cat /etc/filebrowser/env) \
 
 ### Updating
 
-- **filebrowser:** `filebrowser-update`. It downloads and verifies the release,
+- **filebrowser:** `filebrowser-update`. It downloads and verifies the release
+  (signature, checksums, signed version; nothing older than what is installed,
+  see [Versions and rollback](#versions-and-rollback)),
   backs up the database (`/var/backups/filebrowser`, last 5 kept), installs the
   new version next to the old one (`/usr/local/lib/filebrowser/<version>`),
   restarts, waits for `filebrowser health` and **rolls back automatically** if
@@ -209,6 +270,7 @@ Any S3-compatible store works the same way (set `region` if it needs one).
 ```sh
 cd deploy/docker
 cat > .env <<'EOF'
+FB_VERSION=v1.2.3@sha256:<verified digest, see below>
 POSTGRES_PASSWORD=<random>
 FB_APP_ORIGIN=https://files.example.com
 FB_SHARE_ORIGIN=https://share.example.com
@@ -233,9 +295,35 @@ docker compose exec filebrowser filebrowser user add admin -admin
   refuses to start with a media self-test error.
 - filebrowser runs as PID 1 and reaps the sandbox's helper processes itself; no
   `--init` needed.
-- Update: `docker compose pull && docker compose up -d` (pin a version tag
-  instead of `latest` if you prefer explicit updates; back up with
+- Update: verify the new release's image as below, put it in `FB_VERSION`, then
+  `docker compose pull && docker compose up -d` (back up first with
   `docker compose exec postgres pg_dump -U filebrowser -Fc filebrowser > backup.dump`).
+
+### Verifying and pinning the image
+
+A registry tag can be moved by anyone who can write to the package, so the
+compose file has no default image: `FB_VERSION` must name a release, and should
+carry the digest you verified. The release workflow attests each image digest
+(a Sigstore signature under the workflow's identity, no long-lived key):
+
+```sh
+# The digest the registry currently gives for the release ("Digest: sha256:...").
+docker buildx imagetools inspect ghcr.io/optocloud/filebrowser:v1.2.3
+# Was exactly that digest built by this repository's release workflow, from tag v1.2.3?
+gh attestation verify oci://ghcr.io/optocloud/filebrowser@sha256:<digest> \
+  --repo OptoCloud/Filebrowser \
+  --signer-workflow OptoCloud/Filebrowser/.github/workflows/release.yml \
+  --source-ref refs/tags/v1.2.3
+```
+
+Only when that succeeds, set `FB_VERSION=v1.2.3@sha256:<digest>` in `.env`.
+Docker then runs that image and no other, whatever the tag points at later.
+`--source-ref` is what stops an older release's image from passing as a newer
+one. A bare `FB_VERSION=v1.2.3` still works, but trusts the registry at every
+pull; `latest` is only moved to attested digests, and is checked by nobody.
+Write the repository in `--signer-workflow` with the capitalisation GitHub shows
+for it. While the repository is private, `gh` needs `gh auth login` with read
+access to it. Images of releases up to v0.8.4 have no attestation.
 
 ## 3. Windows
 
@@ -246,7 +334,9 @@ example `C:\Program Files\ffmpeg\bin`.
 Starting with v0.8.3, keep `trust.ps1` beside `update.ps1`. For an existing
 installation, verify the deployment archive as described above and copy both
 scripts from `deploy/windows` to `C:\Program Files\filebrowser` before updating.
-The binary updater does not replace these scripts.
+The binary updater does not replace these scripts, so copy them again from the
+first release after v0.8.4 to get its version checks
+([Versions and rollback](#versions-and-rollback)).
 
 The installer and updater reject reparse points, untrusted owners and unexpected
 access grants on the settings directory, update settings, signing keys and backup
@@ -274,9 +364,10 @@ From an elevated PowerShell 7 prompt, in the extracted `deploy\windows`:
   together with the server). Every run has a container of its own, and what it
   leaves in the cache keeps no access for any container.
 - Update: `& 'C:\Program Files\filebrowser\update.ps1'` (same verification,
-  database backup via pg_dump, health check and automatic rollback as on
-  Linux; `-Check`, `-Rollback`, `-From DIR`). Schedule it with Task Scheduler
-  if you want automatic updates.
+  version checks, database backup via pg_dump, health check and automatic
+  rollback as on Linux; `-Check`, `-Rollback`, `-Version vX.Y.Z`, `-From DIR`,
+  `-AllowDowngrade`). Schedule it with Task Scheduler if you want automatic
+  updates.
 - Put a TLS-terminating proxy or Cloudflare Tunnel in front, as on Linux.
 
 ## Before going public

@@ -7,6 +7,7 @@
 #
 # --from DIR installs the release files in DIR (filebrowser-linux-<arch>,
 # deploy.tar.gz, SHA256SUMS, SHA256SUMS.sig) instead of downloading the latest release.
+# Either way the release installed is never older than the deploy.tar.gz this script is from.
 # Optional environment: FB_REPO (default optocloud/filebrowser), GITHUB_TOKEN
 # (read-only token for a private repository), FFMPEG=debian|jellyfin
 # (default debian), FB_UID (default 990; the host sees uid 100000+FB_UID).
@@ -21,6 +22,10 @@ FFMPEG=${FFMPEG:-debian}
 FB_UID=${FB_UID:-990}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ETC=/etc/filebrowser
+# A release's deploy.tar.gz names its own version. Which release is "latest" is not signed,
+# so without a floor a first install would take whatever older release that points at.
+FLOOR=
+[ -r "$HERE/../VERSION" ] && FLOOR=$(cat "$HERE/../VERSION")
 
 log() { echo "install: $*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -121,9 +126,9 @@ EOF
 log "installing filebrowser"
 install -m 0755 "$HERE/filebrowser-update" /usr/local/sbin/filebrowser-update
 if [ -n "$FROM" ]; then
-	filebrowser-update --from "$FROM"
+	filebrowser-update ${FLOOR:+--min-version "$FLOOR"} --from "$FROM"
 else
-	filebrowser-update # latest release (settings from update.env)
+	filebrowser-update ${FLOOR:+--min-version "$FLOOR"} # latest release (settings from update.env)
 fi
 
 if [ ! -f "$ETC/filebrowser.toml" ]; then

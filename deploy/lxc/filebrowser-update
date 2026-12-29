@@ -3,14 +3,21 @@
 #
 #   filebrowser-update               update to the latest release (if newer)
 #   filebrowser-update --check       report whether an update is available (exit 10 if so)
-#   filebrowser-update --version vX  install a specific release
+#   filebrowser-update --version vX  install a specific release (not older than the installed one)
 #   filebrowser-update --from DIR    install from downloaded release files (offline)
 #   filebrowser-update --rollback    switch back to the previously installed version
 #   filebrowser-update --auto        what the timer runs: update if AUTO_UPDATE=yes, else --check
 #
-# Every update: verifies signed SHA256SUMS, backs up the database, installs
-# the new version side by side, restarts the service, waits for the health
-# check and rolls back automatically if it fails.
+# Options:
+#   --allow-downgrade   with --version or --from: a deliberate rollback. Also installs a release
+#                       older than the installed one, or one published before SHA256SUMS named
+#                       its version. This updater stays in place, so later updates are checked.
+#   --min-version vX    refuse a release older than vX (install.sh passes its own version)
+#
+# Every update: verifies signed SHA256SUMS and the version they are signed for, refuses a
+# release older than the installed one, backs up the database, installs the new version side
+# by side, restarts the service, waits for the health check and rolls back automatically if
+# it fails.
 #
 # Settings: /etc/filebrowser/update.env (FB_REPO, GITHUB_TOKEN, AUTO_UPDATE).
 set -euo pipefail
@@ -20,6 +27,7 @@ ETC=/etc/filebrowser
 LIB=/usr/local/lib/filebrowser
 BACKUPS=/var/backups/filebrowser
 SERVICE=filebrowser
+UPDATER=/usr/local/sbin/filebrowser-update
 FB_REPO=optocloud/filebrowser
 GITHUB_TOKEN=
 AUTO_UPDATE=no
@@ -43,8 +51,50 @@ api() {
 		${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} "https://api.github.com/repos/$FB_REPO/$1"
 }
 
+# A release version is vMAJOR.MINOR.PATCH without leading zeros, as release.yml requires of
+# a tag. Nothing else is ever compared.
+RELEASE_RE='^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$'
+is_release() { [[ "$1" =~ $RELEASE_RE ]]; }
+
+# newer A B: release version A is strictly newer than release version B.
+newer() {
+	local a b i
+	IFS=. read -r -a a <<<"${1#v}"
+	IFS=. read -r -a b <<<"${2#v}"
+	for i in 0 1 2; do
+		if [ "${a[i]}" -gt "${b[i]}" ]; then return 0; fi
+		if [ "${a[i]}" -lt "${b[i]}" ]; then return 1; fi
+	done
+	return 1
+}
+
+# "none" before the first install, "unknown" when the installed binary does not answer.
 current_version() {
-	if [ -x "$LIB/current/filebrowser" ]; then "$LIB/current/filebrowser" version; else echo none; fi
+	if [ ! -x "$LIB/current/filebrowser" ]; then
+		echo none
+	else
+		"$LIB/current/filebrowser" version 2>/dev/null || echo unknown
+	fi
+}
+
+# acceptable VERSION INSTALLED: dies unless VERSION may replace INSTALLED. A signed release
+# stays validly signed for ever, so without this whoever can edit the repository's releases,
+# but cannot sign one, could move hosts back to a release with known holes.
+acceptable() {
+	local new=$1 cur=$2
+	if [ -n "$MIN_VERSION" ]; then
+		if ! is_release "$new" || newer "$MIN_VERSION" "$new"; then
+			die "$new is older than $MIN_VERSION, the oldest release accepted (--min-version)"
+		fi
+	fi
+	if [ "$ALLOW_DOWNGRADE" = yes ] || [ "$cur" = none ] || [ "$new" = "$cur" ]; then
+		return 0
+	fi
+	is_release "$new" || die "'$new' is not a release version"
+	is_release "$cur" ||
+		die "the installed version '$cur' is not a release, so $new cannot be compared with it (--version $new --allow-downgrade installs it anyway)"
+	newer "$new" "$cur" ||
+		die "$new is older than the installed $cur (a deliberate rollback needs --allow-downgrade)"
 }
 
 # fetch_release TAG DIR: download the release's files for this host into DIR.
@@ -63,14 +113,19 @@ fetch_release() {
 	done
 }
 
+# verify DIR: checks the signature and the checksums, and sets SIGNED_VERSION to the release
+# the checksums are signed for (empty for a release from before they named one).
 verify() {
 	local dir=$1
 	[ -s "$ETC/release_signers" ] || die "missing trusted release_signers in $ETC"
 	ssh-keygen -Y verify -f "$ETC/release_signers" -I filebrowser-release -n filebrowser-release \
 		-s "$dir/SHA256SUMS.sig" <"$dir/SHA256SUMS" >/dev/null || die "SHA256SUMS signature is invalid"
 	(cd "$dir" && sha256sum "$BIN_NAME" deploy.tar.gz > actual) || die "cannot hash release"
-	grep -Fxf "$dir/actual" "$dir/SHA256SUMS" | sort -u > "$dir/matched"
+	{ grep -Fxf "$dir/actual" "$dir/SHA256SUMS" || true; } | sort -u > "$dir/matched"
 	[ "$(wc -l < "$dir/matched")" -eq 2 ] || die "checksum mismatch"
+	# "# filebrowser-release vX.Y.Z" is the line that ties these checksums to one release.
+	SIGNED_VERSION=$(sed -n 's/^# filebrowser-release //p' "$dir/SHA256SUMS")
+	[ -z "$SIGNED_VERSION" ] || is_release "$SIGNED_VERSION" || die "SHA256SUMS is signed for an invalid version"
 }
 
 healthy() {
@@ -92,7 +147,8 @@ switch_to() {
 	fi
 }
 
-# install_units DIR: refresh systemd units shipped with the release.
+# install_units DIR KEEP_UPDATER: refresh systemd units shipped with the release, and this
+# script unless KEEP_UPDATER is yes.
 install_units() {
 	local d=$1/deploy changed=0 f src
 	for f in filebrowser.service lxc/filebrowser-update.service lxc/filebrowser-update.timer; do
@@ -103,7 +159,9 @@ install_units() {
 			changed=1
 		fi
 	done
-	install -m 0755 "$d/lxc/filebrowser-update" /usr/local/sbin/filebrowser-update
+	if [ "$2" != yes ] || [ ! -x "$UPDATER" ]; then
+		install -m 0755 "$d/lxc/filebrowser-update" "$UPDATER"
+	fi
 	[ "$changed" = 1 ] && systemctl daemon-reload
 	return 0
 }
@@ -119,8 +177,10 @@ backup_db() {
 	echo "$file"
 }
 
+# install_dir DIR [TAG]: install the release files in DIR, which must be release TAG when the
+# files were asked for by tag.
 install_dir() {
-	local ver dir prev oldprev backup f
+	local want=${2:-} ver cur dir prev oldprev backup f keep_updater=no
 	# Work on a private copy, so what is verified is what gets installed.
 	WORK=$(mktemp -d)
 	trap 'rm -rf "${WORK:-}" "${tmp:-}"' EXIT
@@ -128,19 +188,37 @@ install_dir() {
 		[ -f "$1/$f" ] && cp "$1/$f" "$WORK/"
 	done
 	verify "$WORK"
+	cur=$(current_version)
+	if [ -n "$SIGNED_VERSION" ]; then
+		# Decided on the signed version, before the downloaded binary is run at all.
+		[ -z "$want" ] || [ "$SIGNED_VERSION" = "$want" ] ||
+			die "release $want holds the files of $SIGNED_VERSION"
+		acceptable "$SIGNED_VERSION" "$cur"
+	elif [ "$ALLOW_DOWNGRADE" != yes ]; then
+		die "SHA256SUMS does not name the version it is signed for, as in releases older than this updater (installing one deliberately needs --allow-downgrade)"
+	fi
 	chmod 0755 "$WORK/$BIN_NAME"
 	ver=$("$WORK/$BIN_NAME" version)
 	[[ "$ver" =~ ^v[0-9A-Za-z.+-]+$ ]] || die "unexpected version string '$ver'"
+	[ "$ver" = "${SIGNED_VERSION:-$ver}" ] || die "the binary reports $ver but is signed as $SIGNED_VERSION"
+	[ "$ver" = "${want:-$ver}" ] || die "the binary reports $ver but $want was asked for"
+	acceptable "$ver" "$cur"
 	dir=$LIB/$ver
 	prev=$(readlink -f "$LIB/current" 2>/dev/null || true)
 	oldprev=$(readlink -f "$LIB/previous" 2>/dev/null || true)
 	[ "$prev" = "$dir" ] && { log "$ver is already installed"; return 0; }
+	# An older release ships an older updater, which may not check versions at all: going
+	# back to one keeps this script, so the way forward is still checked.
+	if [ -z "$SIGNED_VERSION" ] || { is_release "$cur" && newer "$cur" "$ver"; }; then
+		keep_updater=yes
+	fi
 
 	backup=$(backup_db "$ver")
 	install -d -m 0755 "$LIB" "$dir"
 	install -m 0755 "$WORK/$BIN_NAME" "$dir/filebrowser"
-	tar -xzf "$WORK/deploy.tar.gz" -C "$dir"
-	install_units "$dir"
+	# As root, tar would otherwise hand the files to whatever uid the archive names.
+	tar --no-same-owner -xzf "$WORK/deploy.tar.gz" -C "$dir"
+	install_units "$dir" "$keep_updater"
 	[ -n "$prev" ] && ln -sfn "$prev" "$LIB/previous"
 	switch_to "$dir"
 
@@ -166,16 +244,42 @@ install_dir() {
 	done
 }
 
-cmd=${1:-update}
-case "$cmd" in
-	--check | update | --auto | --version | --from | --rollback) ;;
-	-h | --help) sed -n '2,19p' "$0"; exit 0 ;;
-	*) die "unknown option $cmd (see --help)" ;;
-esac
+cmd=
+arg=
+ALLOW_DOWNGRADE=no
+MIN_VERSION=
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--check | update | --auto | --rollback | --version | --from)
+			[ -z "$cmd" ] || die "$cmd and $1 cannot be combined (see --help)"
+			cmd=$1
+			if [ "$1" = --version ] || [ "$1" = --from ]; then
+				[ $# -ge 2 ] || die "$1 needs a value (see --help)"
+				arg=$2
+				shift
+			fi
+			;;
+		--allow-downgrade) ALLOW_DOWNGRADE=yes ;;
+		--min-version)
+			[ $# -ge 2 ] || die "--min-version needs a version"
+			MIN_VERSION=$2
+			shift
+			;;
+		-h | --help) sed -n '2,/^[^#]/{/^#/p}' "$0"; exit 0 ;;
+		*) die "unknown option $1 (see --help)" ;;
+	esac
+	shift
+done
+cmd=${cmd:-update}
+# Never the default and never the timer: a rollback names the release it goes back to.
+if [ "$ALLOW_DOWNGRADE" = yes ] && [ "$cmd" != --version ] && [ "$cmd" != --from ]; then
+	die "--allow-downgrade needs --version or --from"
+fi
+[ -z "$MIN_VERSION" ] || is_release "$MIN_VERSION" || die "--min-version needs vMAJOR.MINOR.PATCH, got '$MIN_VERSION'"
 
 if [ "$cmd" = --from ]; then
-	[ -d "${2:-}" ] || die "--from needs a directory"
-	install_dir "$2"
+	[ -d "$arg" ] || die "--from needs a directory"
+	install_dir "$arg"
 	exit 0
 fi
 if [ "$cmd" = --rollback ]; then
@@ -189,24 +293,31 @@ if [ "$cmd" = --rollback ]; then
 	exit 0
 fi
 
-tag=latest
-[ "$cmd" = --version ] && tag=${2:?--version needs a tag}
 cur=$(current_version)
-if [ "$tag" = latest ]; then
+if [ "$cmd" = --version ]; then
+	tag=$arg
+	is_release "$tag" || die "--version needs vMAJOR.MINOR.PATCH, got '$tag'"
+else
 	rel=$(api releases/latest) ||
 		die "cannot read the releases of $FB_REPO (private repository? set GITHUB_TOKEN in $ETC/update.env)"
 	tag=$(jq -r .tag_name <<<"$rel")
-	[ -n "$tag" ] && [ "$tag" != null ] || die "could not determine the latest release"
+	is_release "$tag" || die "could not determine the latest release (got '$tag')"
+	# Which release is "latest" is not signed: one that is not newer is never an update.
+	if [ "$tag" = "$cur" ]; then log "up to date ($cur)"; exit 0; fi
+	if is_release "$cur" && newer "$cur" "$tag"; then
+		log "up to date ($cur); the latest release, $tag, is older and is ignored"
+		exit 0
+	fi
 fi
 if [ "$cmd" = --check ] || { [ "$cmd" = --auto ] && [ "$AUTO_UPDATE" != yes ]; }; then
-	if [ "$tag" = "$cur" ]; then log "up to date ($cur)"; exit 0; fi
 	log "update available: $cur -> $tag (run filebrowser-update)"
 	exit 10
 fi
-[ "$tag" = "$cur" ] && [ "$cmd" != --version ] && { log "up to date ($cur)"; exit 0; }
+# Refused here before anything is downloaded, and again on what the release is signed for.
+acceptable "$tag" "$cur"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 log "downloading $tag"
 fetch_release "$tag" "$tmp"
-install_dir "$tmp"
+install_dir "$tmp" "$tag"

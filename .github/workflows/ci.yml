@@ -12,6 +12,8 @@ on:
 permissions:
   contents: read
 
+# No job keeps the checkout token: nothing here talks to the repository afterwards, and
+# every job runs third-party code (npm packages, Go modules, scanners).
 jobs:
   web:
     runs-on: ubuntu-latest
@@ -20,6 +22,8 @@ jobs:
         working-directory: web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: web/.nvmrc
@@ -41,8 +45,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Exercise the shipped Docker sandbox and health check
         run: bash .github/ci/docker-test.sh
+      - name: Exercise the LXC updater's release checks on Debian 13
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" \
+            debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 bash /src/.github/ci/update-test.sh
 
   go:
     needs: web
@@ -61,6 +71,8 @@ jobs:
       FB_TEST_DATABASE_URL: postgres://filebrowser:ci@localhost:5432/filebrowser?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -99,6 +111,8 @@ jobs:
       image: semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: semgrep scan --config p/golang --config p/javascript --config p/secrets --error
 
   windows:
@@ -110,6 +124,8 @@ jobs:
       FB_TEST_DATABASE_URL: postgres://postgres:root@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -120,6 +136,9 @@ jobs:
       - name: Verify Windows installer trust checks
         shell: pwsh
         run: ./.github/ci/windows-trust.ps1
+      - name: Verify Windows updater release checks
+        shell: pwsh
+        run: ./.github/ci/windows-update.ps1
       - name: Start PostgreSQL and install ffmpeg
         shell: pwsh
         run: |

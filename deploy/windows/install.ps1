@@ -67,9 +67,17 @@ foreach ($scriptName in 'trust.ps1', 'update.ps1') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $scriptName) -Destination $Prog -Force
 }
 
-# Binary.
+# Binary. A release's deploy.tar.gz names its own version. Which release is
+# "latest" is not signed, so without a floor a first install would take
+# whatever older release that points at.
 $update = Join-Path $Prog 'update.ps1'
-if ($From) { & $update -From $From } else { & $update }
+$updateArgs = @{}
+if ($From) { $updateArgs.From = $From }
+$bundled = Join-Path $PSScriptRoot '../VERSION'
+if (Test-Path -LiteralPath $bundled -PathType Leaf) {
+    $updateArgs.MinVersion = "$(Get-Content -LiteralPath $bundled -TotalCount 1)".Trim()
+}
+& $update @updateArgs
 if ($LASTEXITCODE) { throw 'installing the binary failed' }
 
 # Configuration.

@@ -9,8 +9,13 @@ Supported platforms:
 | Target | Base | ffmpeg sandbox | Updates |
 |---|---|---|---|
 | **Proxmox LXC** (primary) | Debian 13 "trixie" | bubblewrap | `filebrowser-update` (backup, health check, rollback) + unattended-upgrades |
-| Docker | `debian:13-slim` | bubblewrap (shipped seccomp profile) | `docker compose pull && docker compose up -d` |
+| Docker | `debian:13-slim` | bubblewrap (shipped seccomp profile) | attested image pinned by version and digest, `docker compose pull && docker compose up -d` |
 | Windows | Windows 10/11, Server 2019+ | AppContainer + Job Object | `update.ps1` (backup, health check, rollback) |
+
+Releases are signed: the updaters verify signed checksums that name their
+version and install nothing older than what is installed, and each Docker image
+digest carries a build provenance attestation. See
+[deploy/README.md](deploy/README.md#releases).
 
 Licensed under the [GNU AGPL v3](LICENSE).
 
