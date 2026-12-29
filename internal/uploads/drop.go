@@ -62,11 +62,17 @@ func (u *Uploads) dropPlan(res *shares.Resolved, meta tushandler.MetaData, size 
 		}
 		base = files.Join(base, who)
 	}
-	if dir, name, err = target(base, meta); err != nil {
+	if dir, name, err = target(base, meta, true); err != nil {
 		return "", "", lim, err
 	}
-	dir, err = u.files.FS.Authorize(res.Access, dir, files.PermWrite)
-	if err != nil || !files.Within(dir, res.Root) {
+	// What the uploader named goes around whatever is in its way below the
+	// link's folder, so that no answer depends on what is there (see reach).
+	if dir, err = u.reach(dir, depth(res.Root)); err != nil {
+		return "", "", lim, refuseDir(err)
+	}
+	// reach followed no link, so the path is already the real one.
+	real, err := u.files.FS.Authorize(res.Access, dir, files.PermWrite)
+	if err != nil || real != dir || !files.Within(dir, res.Root) {
 		return "", "", lim, reject(http.StatusForbidden, "forbidden")
 	}
 	lim = u.shares.Limits(res.Share)

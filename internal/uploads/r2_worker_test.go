@@ -43,7 +43,7 @@ func TestR2DropDestination(t *testing.T) {
 	if _, err := r.checkDestination(cancelled, up); err == nil || errors.As(err, &denied) {
 		t.Fatalf("lookup failure became a permanent refusal: %v", err)
 	}
-	if err := db.FinishR2Upload(ctx, "missing", store.R2Done, "inbox/placed", ""); !errors.Is(err, store.ErrNotFound) {
+	if err := db.FinishR2Upload(ctx, "missing", store.R2Pulling, store.R2Done, "inbox/placed", ""); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("missing row accepted as committed: %v", err)
 	}
 	up.ID = "abc123"

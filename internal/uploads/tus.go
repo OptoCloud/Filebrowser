@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"syscall"
 
 	tushandler "github.com/tus/tusd/v2/pkg/handler"
 
@@ -24,7 +25,14 @@ func reject(status int, msg string) tushandler.Error {
 
 // target validates upload metadata and returns the destination directory
 // (relative to files_root) and file name. relativePath supports folder uploads.
-func target(base string, meta tushandler.MetaData) (dir, name string, err error) {
+//
+// dir may name folders that exist under names nobody could give them here
+// (made over SMB, say), so by itself it is only cleaned: reach then holds
+// what an upload would newly make of it to the rules for new names. With
+// strict, for a drop link, every folder named must pass those rules and the
+// whole is no deeper than a relative path may be, whether it exists or not:
+// the answer must not tell the uploader which folders do.
+func target(base string, meta tushandler.MetaData, strict bool) (dir, name string, err error) {
 	name = meta["filename"]
 	if files.ValidName(name) != nil {
 		return "", "", reject(http.StatusBadRequest, `invalid file name (names cannot contain < > : " | ? * or end in a dot or space)`)
@@ -33,10 +41,17 @@ func target(base string, meta tushandler.MetaData) (dir, name string, err error)
 	if err != nil {
 		return "", "", reject(http.StatusBadRequest, "invalid directory")
 	}
+	if strict && sub != "" {
+		for c := range strings.SplitSeq(sub, "/") {
+			if files.ValidName(c) != nil {
+				return "", "", reject(http.StatusBadRequest, "invalid directory")
+			}
+		}
+	}
 	dir = files.Join(base, sub)
 	if rp := meta["relativePath"]; rp != "" && rp != name {
 		parts := strings.Split(rp, "/")
-		if len(parts) > 64 || parts[len(parts)-1] != name {
+		if len(parts) > maxDirs || parts[len(parts)-1] != name {
 			return "", "", reject(http.StatusBadRequest, "invalid relative path")
 		}
 		for _, p := range parts[:len(parts)-1] {
@@ -46,8 +61,32 @@ func target(base string, meta tushandler.MetaData) (dir, name string, err error)
 			dir = files.Join(dir, p)
 		}
 	}
+	// (One less than a relative path's, for the folder that a drop link may
+	// put before these for the uploader's name.)
+	if strict && depth(dir)-depth(base) >= maxDirs {
+		return "", "", reject(http.StatusBadRequest, "invalid directory")
+	}
 	if _, err := files.Clean(dir); err != nil {
 		return "", "", reject(http.StatusBadRequest, "invalid directory")
+	}
+	return dir, name, nil
+}
+
+// userTarget is target for a user's own upload: where it would go, with
+// the user's access to it checked and the path made sure of (see reach).
+// Errors are rejections.
+func (u *Uploads) userTarget(a *files.Access, meta tushandler.MetaData) (dir, name string, err error) {
+	if dir, name, err = target("", meta, false); err != nil {
+		return "", "", err
+	}
+	if dir, err = u.files.FS.Authorize(a, dir, files.PermWrite); errors.Is(err, syscall.ENOTDIR) {
+		// (What Unix answers of a path that goes on below a file.)
+		return "", "", refuseDir(files.ErrNotDir)
+	} else if err != nil {
+		return "", "", reject(http.StatusForbidden, "forbidden")
+	}
+	if dir, err = u.reach(dir, -1); err != nil {
+		return "", "", refuseDir(err)
 	}
 	return dir, name, nil
 }
@@ -70,13 +109,9 @@ func (u *Uploads) appCreate(ev tushandler.HookEvent) (tushandler.HTTPResponse, t
 	if id == nil {
 		return tushandler.HTTPResponse{}, tushandler.FileInfoChanges{}, reject(http.StatusUnauthorized, "unauthorized")
 	}
-	dir, name, err := target("", ev.Upload.MetaData)
+	dir, name, err := u.userTarget(id.Access, ev.Upload.MetaData)
 	if err != nil {
 		return tushandler.HTTPResponse{}, tushandler.FileInfoChanges{}, err
-	}
-	dir, err = u.files.FS.Authorize(id.Access, dir, files.PermWrite)
-	if err != nil {
-		return tushandler.HTTPResponse{}, tushandler.FileInfoChanges{}, reject(http.StatusForbidden, "forbidden")
 	}
 	uploadID, err := u.reserve(ev, id.User)
 	if err != nil {
@@ -121,7 +156,9 @@ func (u *Uploads) shareCreate(ev tushandler.HookEvent) (tushandler.HTTPResponse,
 }
 
 // release gives back what an upload that will not be finished had reserved:
-// its owner's quota and, through a drop link, the link's allowance.
+// its owner's quota and, through a drop link, the link's allowance. It is
+// called when the upload's staged data has been removed (see
+// rootUpload.Terminate), not before: what is on disk stays counted.
 func (u *Uploads) release(ctx context.Context, info tushandler.FileInfo) {
 	u.files.Release(info.ID)
 	u.releaseDrop(ctx, fact(info, storageOwner, legacyOwner), info.Size)
@@ -148,7 +185,7 @@ func (u *Uploads) shareFinish(ev tushandler.HookEvent) (tushandler.HTTPResponse,
 	if lim := u.shares.Limits(res.Share); len(lim.Types) > 0 {
 		t, err := u.verify(ev.Upload)
 		if err != nil || !lim.Allows(t.Mime) {
-			u.discard(ev.Context, ev.Upload)
+			// (finished discards what is refused.)
 			return tushandler.HTTPResponse{}, reject(http.StatusUnsupportedMediaType, "this link does not accept this kind of file")
 		}
 	}
@@ -159,8 +196,11 @@ func (u *Uploads) shareFinish(ev tushandler.HookEvent) (tushandler.HTTPResponse,
 	u.files.AddUsage(res.Owner.ID, ev.Upload.Size)
 	u.audit.LogUser(ev.Context, &res.Owner.ID, audit.ShareUpload, final,
 		map[string]any{"share_id": res.Share.ID, "size": ev.Upload.Size})
-	// Uploaders to a drop link learn only the stored file name, not the path.
-	return tushandler.HTTPResponse{Header: tushandler.HTTPHeader{"X-Fb-Name": files.Base(final)}}, nil
+	// Uploaders to a drop link learn nothing of what the folder holds: not
+	// the path, and not the name the file was stored under either, which is
+	// another one ("name (1)") exactly when the name was taken. They are told
+	// the name they gave.
+	return tushandler.HTTPResponse{Header: tushandler.HTTPHeader{"X-Fb-Name": fact(ev.Upload, storageName, legacyName)}}, nil
 }
 
 // verify types a received upload by its content.
@@ -173,12 +213,14 @@ func (u *Uploads) verify(info tushandler.FileInfo) (files.Type, error) {
 	return files.VerifyFile(fact(info, storageName, legacyName), f, info.Size)
 }
 
-// discard removes a received upload that is refused, with its reservations.
+// discard removes a received upload that is refused or cannot be placed,
+// with its reservations. If the data cannot be removed, the upload stays as
+// it is, still counted, for Cleanup to try again.
 func (u *Uploads) discard(ctx context.Context, info tushandler.FileInfo) {
-	root := u.files.FS.Root()
-	_ = root.Remove(binPath(info))
-	_ = root.Remove(infoPath(info.ID))
-	u.release(ctx, info)
+	up := &rootUpload{root: u.files.FS.Root(), info: info, ended: u.store.ended}
+	if err := up.Terminate(ctx); err != nil {
+		slog.Error("discard upload", "upload", info.ID, "err", err)
+	}
 }
 
 // place moves a completed upload to its destination, re-checking permissions.

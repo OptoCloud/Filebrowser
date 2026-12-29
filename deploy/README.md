@@ -168,15 +168,33 @@ API tokens and drop links alike; without the `[r2]` section nothing changes.
    # threshold = 1073741824          # files from this size go through the bucket
    # part_size = 67108864            # 64 MiB
    # max_pending_bytes = 214748364800 # what uploads in progress may hold there
+   # max_pending_bytes_per_user = 0   # how much of that one user may hold (0: half)
    ```
 
 The browser is never given those credentials: for each part of a file the
 server signs an address good for that upload, that part and that exact size,
 for 15 minutes. What a user or a drop link may upload is decided before
 anything is sent, as for other uploads. Each part fetched from the bucket is
-checked against the checksum the bucket holds for it; if the store's part
-ETags are not MD5 sums, the server log says the parts do not match and
-`verify_md5 = false` turns that check off (sizes are always checked).
+checked against the checksum the bucket holds for it, and a file whose parts
+have none is not fetched at all: if the store's part ETags are not MD5 sums,
+uploads are refused when they are completed, the server log says why, and
+`verify_md5 = false` turns that check off (sizes are always checked). The
+server asks only the configured endpoint: it does not follow a redirect from
+there.
+
+An upload holds its room in the bucket, and its quota, from the moment it is
+begun, so that room is not to be had for nothing:
+
+- The uploads of one user, together with those through that user's drop
+  links, hold at most `max_pending_bytes_per_user` (half of
+  `max_pending_bytes` if unset), and a file larger than that cannot go through
+  the bucket for them. An administrator's own uploads are held only to
+  `max_pending_bytes`.
+- An upload of which the bucket has not received one whole part within an hour
+  (per 64 MiB of `part_size`) is dropped. After that it may stand still for a
+  day (two hours on a drop link) since the bucket last received more of it.
+- Fetching a file from the bucket is tried ten times over about three hours.
+  Then the upload fails, its object is deleted and its room given back.
 
 Any S3-compatible store works the same way (set `region` if it needs one).
 

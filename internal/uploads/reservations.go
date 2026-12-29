@@ -105,8 +105,7 @@ func (u *Uploads) Cleanup(maxAge time.Duration) {
 			if fresh {
 				continue // still being written
 			}
-			_ = ru.Terminate(context.Background())
-			u.release(context.Background(), ru.info)
+			_ = ru.Terminate(context.Background()) // which gives back what it held
 			continue
 		}
 		if !stale(infoPath(id)) {

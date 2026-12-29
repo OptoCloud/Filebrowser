@@ -26,6 +26,9 @@ import (
 // planted in a staging directory cannot redirect writes outside files_root.
 type rootStore struct {
 	fs *files.FS
+	// ended, if set, is told of each upload whose staged data was removed
+	// unfinished, to give back what the upload held.
+	ended func(context.Context, tushandler.FileInfo)
 }
 
 // storageDir is the FileInfo.Storage key holding the staging directory (a
@@ -65,7 +68,7 @@ func (s rootStore) NewUpload(_ context.Context, info tushandler.FileInfo) (tusha
 		}
 	}
 	info.Storage = st
-	u := &rootUpload{root: s.fs.Root(), info: info}
+	u := &rootUpload{root: s.fs.Root(), info: info, ended: s.ended}
 	f, err := u.root.OpenFile(u.binPath(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
 	if err != nil {
 		return nil, err
@@ -95,7 +98,7 @@ func (s rootStore) GetUpload(_ context.Context, id string) (tushandler.Upload, e
 	if err := json.Unmarshal(data, &info); err != nil || info.ID != id || !stagingDir(info.Storage[storageDir]) {
 		return nil, tushandler.ErrNotFound // corrupt, or written by an older storage backend
 	}
-	u := &rootUpload{root: root, info: info}
+	u := &rootUpload{root: root, info: info, ended: s.ended}
 	fi, err := root.Stat(u.binPath())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, tushandler.ErrNotFound
@@ -111,8 +114,9 @@ func (s rootStore) AsTerminatableUpload(up tushandler.Upload) tushandler.Termina
 }
 
 type rootUpload struct {
-	root *os.Root
-	info tushandler.FileInfo
+	root  *os.Root
+	info  tushandler.FileInfo
+	ended func(context.Context, tushandler.FileInfo)
 }
 
 // binPath is the staged data of info (relative to files_root).
@@ -155,11 +159,23 @@ func (u *rootUpload) GetReader(context.Context) (io.ReadCloser, error) {
 
 func (u *rootUpload) FinishUpload(context.Context) error { return nil }
 
-func (u *rootUpload) Terminate(context.Context) error {
-	for _, p := range []string{u.binPath(), infoPath(u.info.ID)} {
-		if err := u.root.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
+// Terminate removes the staged data and then the upload's record. What the
+// upload held (quota, a drop link's allowance) is given back here and only
+// here: once the data is really gone, and by the one caller that removed the
+// record, so neither a failed removal nor two removals at once (a cancel and
+// the cleanup) can free it early or twice.
+func (u *rootUpload) Terminate(ctx context.Context) error {
+	if err := u.root.Remove(u.binPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	err := u.root.Remove(infoPath(u.info.ID))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if u.ended != nil {
+		u.ended(ctx, u.info)
 	}
 	return nil
 }

@@ -38,7 +38,8 @@ const CONCURRENCY = 3;
 const PART_TRIES = 4;
 
 interface Status {
-  state: 'uploading' | 'uploaded' | 'pulling' | 'done' | 'failed' | 'expired';
+  /** completing: every part is in the bucket, which is making the file of them. */
+  state: 'uploading' | 'completing' | 'uploaded' | 'pulling' | 'done' | 'failed' | 'expired';
   part_size: number;
   parts: number;
   have?: number[];

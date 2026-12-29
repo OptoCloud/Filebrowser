@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"syscall"
 
 	"filebrowser/internal/audit"
 	"filebrowser/internal/auth"
@@ -30,7 +31,14 @@ func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string,
 	}
 	// (A folder that does not exist yet resolves as far as it does, and is made.)
 	dir, err := u.files.FS.Authorize(id.Access, dir, files.PermWrite)
-	if err != nil {
+	if errors.Is(err, syscall.ENOTDIR) {
+		return "", 0, files.ErrNotDir // (what Unix answers of a path that goes on below a file)
+	} else if err != nil {
+		return "", 0, err
+	}
+	// What exists of it must be folders, and the folders it makes are held
+	// to the rules for new names, as in a tus upload.
+	if dir, err = u.reach(dir, -1); err != nil {
 		return "", 0, err
 	}
 	if size > u.maxSize {

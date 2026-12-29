@@ -109,8 +109,9 @@ func md5hex(b []byte) string { s := md5.Sum(b); return hex.EncodeToString(s[:]) 
 // FB_TEST_S3_ENDPOINT is set (see internal/r2), else the fake.
 func r2Harness(t *testing.T) (*harness, *fakeS3) {
 	var fake *fakeS3
+	// (One user may hold the whole buffer here, as the tests of its total need.)
 	r2cfg := config.R2{Region: "auto", Bucket: "bucket", AccessKeyID: "k", SecretAccessKey: "s",
-		Threshold: 1, PartSize: 5 << 20, MaxPendingBytes: 64 << 20, VerifyMD5: true}
+		Threshold: 1, PartSize: 5 << 20, MaxPendingBytes: 64 << 20, MaxPendingBytesPerUser: 64 << 20, VerifyMD5: true}
 	if ep := os.Getenv("FB_TEST_S3_ENDPOINT"); ep != "" {
 		r2cfg.Endpoint, r2cfg.Bucket = ep, os.Getenv("FB_TEST_S3_BUCKET")
 		r2cfg.AccessKeyID, r2cfg.SecretAccessKey, r2cfg.Region = os.Getenv("FB_TEST_S3_KEY"), os.Getenv("FB_TEST_S3_SECRET"), os.Getenv("FB_TEST_S3_REGION")

@@ -1,8 +1,10 @@
 package uploads
 
 import (
-	"context" // #nosec G501 -- the bucket's part checksums are MD5; this checks transport, not authenticity
+	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -84,12 +86,12 @@ func (r *R2) begin(w http.ResponseWriter, req *http.Request, a *r2Actor) {
 		refuse(w, err)
 		return
 	}
-	if err := r.claimRoom(ctx, in.Size); err != nil {
+	if err := r.claimRoom(ctx, a, in.Size); err != nil {
 		refuse(w, err)
 		return
 	}
 	// Once open has recorded the upload, it counts among the pending ones.
-	defer r.unclaimRoom(in.Size)
+	defer r.unclaimRoom(a, in.Size)
 	id := auth.NewToken(16)
 	undo, err := r.reserve(ctx, a, id, in.Size, lim)
 	if err != nil {
@@ -126,19 +128,39 @@ func (r *R2) plan(ctx context.Context, a *r2Actor, in r2Begin) (dir, name string
 		}
 		return r.u.dropPlan(a.share, meta, in.Size)
 	}
-	if dir, name, err = target("", meta); err != nil {
-		return "", "", lim, err
+	dir, name, err = r.u.userTarget(a.access, meta)
+	return dir, name, lim, err
+}
+
+// r2Claim is what the uploads one user is beginning will hold.
+type r2Claim struct {
+	bytes int64
+	n     int
+}
+
+// limited reports whether a's uploads count against one user's share of the
+// room. An administrator's own do not: they could change the limit anyway,
+// and a server with one user is theirs to fill. What comes through a drop
+// link always does, whoever made the link.
+func (a *r2Actor) limited() bool { return a.share != nil || !a.user.IsAdmin() }
+
+// userRoom is the share of the room that one user's uploads may hold.
+func (r *R2) userRoom() int64 {
+	if n := r.cfg.MaxPendingBytesPerUser; n > 0 {
+		return min(n, r.cfg.MaxPendingBytes)
 	}
-	if dir, err = r.u.files.FS.Authorize(a.access, dir, files.PermWrite); err != nil {
-		return "", "", lim, reject(http.StatusForbidden, "forbidden")
-	}
-	return dir, name, lim, nil
+	return r.cfg.MaxPendingBytes / 2
 }
 
 // claimRoom takes room in the bucket for an upload of size bytes that is
 // being begun (what the bucket may hold at once is bounded, being what it can
-// cost), until unclaimRoom. Errors are rejections.
-func (r *R2) claimRoom(ctx context.Context, size int64) error {
+// cost), until unclaimRoom. The room is shared, and holding it costs nothing
+// until the upload is sent, so no one user may take all of it: the uploads
+// counted against one user's quota (their own and those through their drop
+// links) hold at most userRoom together, and r2MaxSending of them at most
+// are being sent. Errors are rejections.
+func (r *R2) claimRoom(ctx context.Context, a *r2Actor, size int64) error {
+	busy := reject(http.StatusServiceUnavailable, "too many large uploads are in progress, try again later")
 	r.roomMu.Lock()
 	defer r.roomMu.Unlock()
 	pending, err := r.store.R2PendingBytes(ctx)
@@ -147,16 +169,40 @@ func (r *R2) claimRoom(ctx context.Context, size int64) error {
 		return reject(http.StatusInternalServerError, "internal error")
 	}
 	if size > r.cfg.MaxPendingBytes-pending-r.opening {
-		return reject(http.StatusServiceUnavailable, "too many large uploads are in progress, try again later")
+		return busy
+	}
+	if a.limited() {
+		room := r.userRoom()
+		if size > room {
+			// Waiting will not help.
+			return reject(http.StatusRequestEntityTooLarge, "this file is larger than the upload buffer takes from one account")
+		}
+		held, sending, err := r.store.R2PendingOf(ctx, a.user.ID, a.user.IsAdmin())
+		if err != nil {
+			slog.Error("r2 pending", "err", err)
+			return reject(http.StatusInternalServerError, "internal error")
+		}
+		mine := r.openingBy[a.user.ID]
+		if size > room-held-mine.bytes || sending+mine.n >= r2MaxSending {
+			return busy
+		}
+		r.openingBy[a.user.ID] = r2Claim{bytes: mine.bytes + size, n: mine.n + 1}
 	}
 	r.opening += size
 	return nil
 }
 
-func (r *R2) unclaimRoom(size int64) {
+func (r *R2) unclaimRoom(a *r2Actor, size int64) {
 	r.roomMu.Lock()
 	defer r.roomMu.Unlock()
 	r.opening -= size
+	if a.limited() {
+		if mine := r.openingBy[a.user.ID]; mine.n <= 1 {
+			delete(r.openingBy, a.user.ID)
+		} else {
+			r.openingBy[a.user.ID] = r2Claim{bytes: mine.bytes - size, n: mine.n - 1}
+		}
+	}
 }
 
 // reserve takes what an upload of size bytes will need: the owner's quota
@@ -236,7 +282,8 @@ func (r *R2) sign(w http.ResponseWriter, req *http.Request, a *r2Actor) {
 		}
 		urls[strconv.Itoa(n)] = r.client.PresignPart(up.ObjectKey, up.UploadID, n, partLen(up.Size, up.PartSize, n), r2PresignTTL)
 	}
-	_ = r.store.TouchR2Upload(req.Context(), up.ID)
+	// Asking for addresses does not keep an upload alive: only what arrives
+	// in the bucket does (see sweep).
 	httpx.JSON(w, http.StatusOK, map[string]any{"urls": urls})
 }
 
@@ -260,6 +307,29 @@ func (r *R2) have(ctx context.Context, up *store.R2Upload) (good []r2.Part, miss
 	return good, missing, nil
 }
 
+// received is how many bytes of up the bucket holds in parts of the size
+// they must have.
+func (r *R2) received(ctx context.Context, up *store.R2Upload) (int64, error) {
+	good, _, err := r.have(ctx, up)
+	var n int64
+	for _, p := range good {
+		n += p.Size
+	}
+	return n, err
+}
+
+// isMD5 reports whether etag can be the MD5 sum of a part.
+func isMD5(etag string) bool {
+	sum, err := hex.DecodeString(etag)
+	return err == nil && len(sum) == 16
+}
+
+// complete makes the object out of the parts. The upload first leaves
+// uploading for completing, which only one request can make it do: a cancel
+// or an expiry that comes at the same moment either wins, and nothing is
+// completed, or finds the upload no longer its to end. Without that step an
+// upload could be given up, and all it held given back, while its object was
+// being made, to lie in the bucket with nothing knowing of it.
 func (r *R2) complete(w http.ResponseWriter, req *http.Request, a *r2Actor) {
 	var in struct {
 		ID string `json:"id"`
@@ -282,33 +352,91 @@ func (r *R2) complete(w http.ResponseWriter, req *http.Request, a *r2Actor) {
 		httpx.JSON(w, http.StatusConflict, map[string]any{"error": "parts are missing", "code": "parts_missing", "missing": missing})
 		return
 	}
-	raw, _ := json.Marshal(parts)
-	if err := r.store.SetR2Parts(ctx, up.ID, raw); err != nil {
-		httpx.InternalError(w, req, err)
-		return
-	}
 	// From here the upload is the server's to finish, whatever the browser does.
 	ctx = context.WithoutCancel(ctx)
-	if err := r.client.CompleteMultipartUpload(ctx, up.ObjectKey, up.UploadID, parts); err != nil {
-		slog.Error("r2 complete", "upload", up.ID, "err", err)
-		httpx.Error(w, http.StatusBadGateway, "the upload could not be completed")
+	if r.cfg.VerifyMD5 {
+		for _, p := range parts {
+			if !isMD5(p.ETag) {
+				// What cannot be checked when it is fetched is not fetched.
+				slog.Error("r2 part has no MD5 checksum: set r2.verify_md5 = false if this store's part ETags are not MD5 sums",
+					"upload", up.ID, "part", p.Number)
+				r.expire(ctx, up, r2NotVerified)
+				httpx.Error(w, http.StatusBadGateway, r2NotVerified)
+				return
+			}
+		}
+	}
+	raw, _ := json.Marshal(parts)
+	if ok, err := r.store.BeginR2Completion(ctx, up.ID, raw); err != nil {
+		httpx.InternalError(w, req, err)
+		return
+	} else if !ok {
+		httpx.ErrorCode(w, http.StatusConflict, "upload_ended", "this upload is no longer being sent")
 		return
 	}
-	if n, err := r.client.Head(ctx, up.ObjectKey); err != nil || n != up.Size {
-		slog.Error("r2 completed object", "upload", up.ID, "size", n, "want", up.Size, "err", err)
-		r.fail(ctx, up, "the completed upload does not have the announced size")
-		httpx.Error(w, http.StatusConflict, "the upload does not have the announced size")
-		return
+	cerr := r.client.CompleteMultipartUpload(ctx, up.ObjectKey, up.UploadID, parts)
+	if cerr != nil {
+		slog.Error("r2 complete", "upload", up.ID, "err", cerr)
 	}
-	if ok, err := r.store.MoveR2Upload(ctx, up.ID, store.R2Uploading, store.R2Uploaded); err != nil || !ok {
-		httpx.Error(w, http.StatusConflict, "this upload was already completed")
-		return
+	switch state, why := r.conclude(ctx, up, cerr); state {
+	case store.R2Uploaded:
+		r.wakeWorker()
+		httpx.JSON(w, http.StatusOK, map[string]any{"state": store.R2Uploaded})
+	case store.R2Failed:
+		httpx.Error(w, http.StatusConflict, why)
+	default:
+		// Being sent again, to be completed once more or cancelled; or not
+		// known, and the worker's to settle (see settle).
+		httpx.Error(w, http.StatusBadGateway, r2NotComplete)
 	}
+}
+
+// conclude decides what became of a completion, cerr being what the bucket
+// answered when asked for it, and moves the upload on from completing: to be
+// pulled if the object is there at its size, and to failed if it is there at
+// another, or neither it nor the parts are there any more. The upload goes
+// back to being sent only if the bucket said that it made nothing of it.
+// After any other error the object may yet come to be (the answer may be all
+// that was lost), so the upload stays as it is, where it cannot be cancelled
+// and its room given back, until the bucket can be asked again. It returns
+// the state the upload is left in and, for failed, why.
+func (r *R2) conclude(ctx context.Context, up *store.R2Upload, cerr error) (state, why string) {
+	n, err := r.client.Head(ctx, up.ObjectKey)
+	switch {
+	case err == nil && n == up.Size:
+		if ok, err := r.store.MoveR2Upload(ctx, up.ID, store.R2Completing, store.R2Uploaded); err != nil || !ok {
+			// Recorded by the worker, if it is not already.
+			slog.Error("r2 completion not recorded", "upload", up.ID, "err", err)
+		}
+		return store.R2Uploaded, ""
+	case err == nil:
+		slog.Error("r2 completed object", "upload", up.ID, "size", n, "want", up.Size)
+		why = "the upload does not have the announced size"
+	case !errors.Is(err, r2.ErrNotFound):
+		slog.Error("r2 completed object", "upload", up.ID, "err", err)
+		return store.R2Completing, ""
+	case errors.Is(cerr, r2.ErrNotFound):
+		// Neither the object nor its parts: there is nothing to wait for.
+		why = r2NotComplete
+	case r2.Refused(cerr):
+		if _, err := r.store.MoveR2Upload(ctx, up.ID, store.R2Completing, store.R2Uploading); err != nil {
+			slog.Error("r2 completion not undone", "upload", up.ID, "err", err)
+			return store.R2Completing, ""
+		}
+		return store.R2Uploading, ""
+	default:
+		return store.R2Completing, ""
+	}
+	r.fail(ctx, up, store.R2Completing, why)
+	return store.R2Failed, why
+}
+
+// wakeWorker has Run look for uploads to pull now.
+func (r *R2) wakeWorker() {
 	select {
 	case r.wake <- struct{}{}:
 	default:
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"state": store.R2Uploaded})
 }
 
 func (r *R2) status(w http.ResponseWriter, req *http.Request, a *r2Actor) {
@@ -331,10 +459,12 @@ func (r *R2) status(w http.ResponseWriter, req *http.Request, a *r2Actor) {
 		}
 		out["have"] = have
 	case store.R2Done:
-		// A drop link's uploader learns the stored name, not the path.
-		out["name"] = files.Base(up.FinalPath)
+		// A drop link's uploader learns nothing of what the folder holds:
+		// not the path, and not the stored name, which differs from the one
+		// they gave exactly when that was taken.
+		out["name"] = up.Name
 		if a.share == nil {
-			out["path"] = up.FinalPath
+			out["name"], out["path"] = files.Base(up.FinalPath), up.FinalPath
 		}
 	case store.R2Failed, store.R2Expired:
 		out["error"] = up.Error
@@ -353,6 +483,10 @@ func (r *R2) abort(w http.ResponseWriter, req *http.Request, a *r2Actor) {
 	if up == nil {
 		return
 	}
-	r.expire(context.WithoutCancel(req.Context()), up, "cancelled")
+	if !r.expire(context.WithoutCancel(req.Context()), up, "cancelled") {
+		// It was completed in the meantime: nothing was given back.
+		httpx.ErrorCode(w, http.StatusConflict, "upload_ended", "this upload is no longer being sent")
+		return
+	}
 	httpx.OK(w)
 }

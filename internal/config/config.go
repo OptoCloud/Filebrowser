@@ -155,6 +155,11 @@ type R2 struct {
 	// MaxPendingBytes bounds what uploads in progress may together hold in
 	// the bucket, and so what the bucket can cost.
 	MaxPendingBytes int64 `toml:"max_pending_bytes"`
+	// MaxPendingBytesPerUser bounds how much of that the uploads of one
+	// user, and those through that user's drop links, may hold together, so
+	// that no one of them can take the whole (0: half of it). An
+	// administrator's own uploads are not held to it.
+	MaxPendingBytesPerUser int64 `toml:"max_pending_bytes_per_user"`
 	// VerifyMD5 checks each part pulled from the bucket against the MD5 the
 	// bucket reported for it. Turn it off for a store whose part ETags are
 	// not MD5 sums.
@@ -301,6 +306,9 @@ func (c Config) Validate() error {
 		}
 		if c.R2.PartSize < 5<<20 || c.R2.PartSize > 5<<30 || c.R2.Threshold < 0 || c.R2.MaxPendingBytes <= 0 {
 			errs = append(errs, errors.New("r2.part_size must be 5 MiB to 5 GiB, threshold not negative and max_pending_bytes positive"))
+		}
+		if c.R2.MaxPendingBytesPerUser < 0 {
+			errs = append(errs, errors.New("r2.max_pending_bytes_per_user cannot be negative"))
 		}
 	}
 	if c.SecurityContact != "" && !strings.HasPrefix(c.SecurityContact, "mailto:") && !strings.HasPrefix(c.SecurityContact, "https://") {

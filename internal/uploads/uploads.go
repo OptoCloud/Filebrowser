@@ -62,7 +62,9 @@ type shareCtxKey struct{}
 func New(fsvc *files.Service, sh *shares.Service, al *audit.Logger, appOrigin, shareOrigin string, maxSize int64,
 	failedLookup, allowDrop func(ip string) bool) (*Uploads, error) {
 	u := &Uploads{files: fsvc, shares: sh, audit: al, maxSize: maxSize, failedLookup: failedLookup, allowDrop: allowDrop}
-	u.store = rootStore{fs: fsvc.FS}
+	// What an upload holds is given back when its staged data is removed,
+	// however that comes about (see rootUpload.Terminate).
+	u.store = rootStore{fs: fsvc.FS, ended: u.release}
 	u.restoreReservations()
 	// One process serves all uploads, so in-memory locks suffice.
 	locker := memorylocker.New()
@@ -82,12 +84,7 @@ func New(fsvc *files.Service, sh *shares.Service, al *audit.Logger, appOrigin, s
 			Cors:                    &tushandler.CorsConfig{Disable: true},
 			PreUploadCreateCallback: create,
 			PreFinishResponseCallback: func(ev tushandler.HookEvent) (tushandler.HTTPResponse, error) {
-				defer fsvc.Release(ev.Upload.ID)
-				return finish(ev)
-			},
-			PreUploadTerminateCallback: func(ev tushandler.HookEvent) (tushandler.HTTPResponse, error) {
-				u.release(ev.Context, ev.Upload)
-				return tushandler.HTTPResponse{}, nil
+				return u.finished(ev, finish)
 			},
 			// tusd logs every request at info level; keep only warnings.
 			Logger: expslog.New(expslog.NewJSONHandler(os.Stderr, &expslog.HandlerOptions{Level: expslog.LevelWarn})).With("component", "tus"),
@@ -106,6 +103,21 @@ func New(fsvc *files.Service, sh *shares.Service, al *audit.Logger, appOrigin, s
 	return u, nil
 }
 
+// finished runs finish for an upload whose last byte has arrived. tusd asks
+// once: an upload that could not be placed is never placed later, so it is
+// discarded with what it holds. Its staged data would otherwise stay on disk
+// with nothing counting it, for as long as cleanup takes to find it.
+func (u *Uploads) finished(ev tushandler.HookEvent, finish func(tushandler.HookEvent) (tushandler.HTTPResponse, error)) (tushandler.HTTPResponse, error) {
+	resp, err := finish(ev)
+	if err != nil {
+		u.discard(ev.Context, ev.Upload)
+		return resp, err
+	}
+	// Placed: the file itself now counts against the quota.
+	u.files.Release(ev.Upload.ID)
+	return resp, nil
+}
+
 // moveIn moves the staged file into dir (made if need be) as name, or as the
 // next free variant of it: nothing is ever overwritten.
 func (u *Uploads) moveIn(staged, dir, name string) (string, error) {
@@ -118,7 +130,22 @@ func (u *Uploads) moveIn(staged, dir, name string) (string, error) {
 	var final string
 	var err error
 	for range 5 {
-		if final, err = fsys.UniquePath(files.Join(dir, name)); err != nil {
+		want := files.Join(dir, name)
+		if len(name) > maxNameLen-len(" (9999)") {
+			// A name this near the length limit leaves no room for a number
+			// (and asking after a name that is too long is an error, not a
+			// no): if it is taken, the variants are those of a shorter one.
+			if _, err := fsys.Lstat(want); !errors.Is(err, files.ErrNotFound) {
+				want = files.Join(dir, roomy(name))
+			}
+		}
+		final, err = fsys.UniquePath(want)
+		if errors.Is(err, files.ErrExists) {
+			// Every numbered variant is taken. The file is stored all the
+			// same: whether it is must not depend on what is there.
+			final, err = files.Join(dir, tagged(name)), nil
+		}
+		if err != nil {
 			break
 		}
 		if err = fsys.Move(staged, final); !errors.Is(err, files.ErrExists) {
