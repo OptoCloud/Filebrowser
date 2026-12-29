@@ -41,6 +41,15 @@ Paths are relative to `files_root`. Each user has **grants** (`path` → `read` 
 grants and everything inside them. Per-user spaces (`users/alice:write`) and a
 shared library (`media:read`) are both just grants.
 
+Three names are reserved and never listed, read or written through the UI, the
+API or a share link, by anyone, at any depth: `.filebrowser` (trash and
+in-progress uploads), `.zfs` (a ZFS dataset's snapshot directory) and the first
+folder of `snapshots_dir`. Spellings a filesystem may take for the same entry
+(other case, other Unicode forms, trailing dots or spaces) are refused too.
+Snapshots are reached only as the earlier versions of a file the user may read.
+With `snapshots_dir = "snaps/daily"`, everything named `snaps` below
+`files_root` is hidden, so give it a name that ordinary folders do not use.
+
 TOTP is mandatory for admins and for anyone with a write grant (they can upload
 and create shares). Such users get a restricted session until they enroll.
 

@@ -62,7 +62,8 @@ type Config struct {
 	// one directory per snapshot, each mirroring files_root: relative to
 	// files_root, ".zfs/snapshot" when files_root is a ZFS dataset. Files in
 	// them are offered as earlier versions. Where the directory does not
-	// exist there are none.
+	// exist there are none. Its first component becomes a reserved name:
+	// nothing of that name, at any depth, is listed or served as a file.
 	SnapshotsDir string `toml:"snapshots_dir"`
 	// MetricsListen is an address (e.g. "127.0.0.1:9101") on which the
 	// server's counters are served at /metrics in the Prometheus format,

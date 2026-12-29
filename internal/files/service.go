@@ -40,8 +40,12 @@ func NewService(fsys *FS, st *store.Store) *Service {
 }
 
 // Need checks that a has at least want on p. Paths with no access at all are
-// reported as not found so their existence is not revealed.
+// reported as not found so their existence is not revealed; reserved names
+// are refused as Clean and Resolve refuse them.
 func Need(a *Access, p string, want Perm) error {
+	if hasReserved(p) {
+		return ErrForbidden
+	}
 	got := a.Perm(p)
 	if got >= want {
 		return nil
@@ -177,6 +181,10 @@ func (s *Service) Restore(ctx context.Context, userID int64, a *Access, id strin
 		return "", ErrNotFound
 	} else if err != nil {
 		return "", err
+	}
+	// The name may have become reserved since it was trashed (snapshots_dir).
+	if IsReservedName(Base(item.OriginalPath)) {
+		return "", ErrForbidden
 	}
 	dir, err := s.FS.Authorize(a, Parent(item.OriginalPath), PermWrite)
 	if err != nil {

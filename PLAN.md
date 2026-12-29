@@ -70,6 +70,7 @@ internet -> Cloudflare Tunnel -> Go binary (unprivileged LXC on pve01)
 
 - **Deny by default:** one middleware requires a valid session on every route. Explicit allowlist only: `/login`, OIDC callback, static assets, share origin routes.
 - **Path confinement:** all file access goes through `os.Root` scoped to the user's allowed root. No string-based path checks. Symlinks cannot escape.
+- **Reserved names:** `.filebrowser` (trash, staged uploads), `.zfs` and the first folder of `snapshots_dir` are refused in every client path, for reads and writes, at any depth and in any spelling a filesystem may fold to them (case, Unicode form, trailing dots and spaces, 8.3 short names by identity). Snapshots are read only by the versions handlers, for a live path the caller may read.
 - Response headers: strict CSP, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, HSTS, `Referrer-Policy: no-referrer`.
 - User files served with `Content-Disposition: attachment` unless a known-safe preview type (image, audio, video, PDF on the share origin).
 - Request body limits on all non-upload endpoints.

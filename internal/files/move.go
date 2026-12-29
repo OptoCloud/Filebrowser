@@ -2,11 +2,13 @@ package files
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 
 	"filebrowser/internal/auth"
 )
@@ -29,16 +31,79 @@ func (f *FS) ReservedDir(dir, sub string) (string, bool) {
 	top, known := f.filesystemTop(dir)
 	if top != "" {
 		p := Join(top, Reserved+"/"+sub)
-		if err := f.mkdirAll(p, 0o750); err == nil {
+		err := f.ownReserved(top)
+		if err == nil {
+			err = f.mkdirAll(p, 0o750)
+		}
+		if err == nil {
 			return p, true
 		}
 		known = false // e.g. a read-only mount: use the central directory
 	}
 	p := Reserved + "/" + sub
-	if err := f.mkdirAll(p, 0o750); err != nil {
+	err := f.ownReserved("")
+	if err == nil {
+		err = f.mkdirAll(p, 0o750)
+	}
+	if err != nil {
 		slog.Error("create reserved directory", "path", p, "err", err)
 	}
 	return p, known
+}
+
+// reservedTops remembers, by filesystem top, the Reserved directory that
+// ownReserved found to be in order, and the tops whose refusal was logged.
+type reservedTops struct {
+	owned, refused sync.Map
+}
+
+// ownReserved makes sure that Reserved in top (a real path) is a directory
+// which the filesystem lists under a reserved name, creating it if there is
+// none. On a filesystem that takes some other spelling for Reserved, one that
+// IsReservedName does not know, a directory of that spelling would otherwise
+// be adopted: made by whoever may write at the top of a mount, listed, zipped
+// and searched like any folder, and filled with other users' trash and staged
+// uploads.
+func (f *FS) ownReserved(top string) error {
+	dir, err := f.openDir(top)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	fi, err := dir.Lstat(Reserved)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Mkdir fails if any spelling of the name exists: what it makes is ours.
+		if err = dir.Mkdir(Reserved, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
+			return mapErr(err)
+		}
+		fi, err = dir.Lstat(Reserved)
+	}
+	if err != nil {
+		return mapErr(err)
+	}
+	if !fi.IsDir() {
+		return ErrNotDir // a file or a symlink in its place
+	}
+	if seen, ok := f.tops.owned.Load(top); ok && os.SameFile(seen.(fs.FileInfo), fi) {
+		return nil
+	}
+	names, err := readNames(dir)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, name := range names {
+		if !IsReservedName(name) {
+			continue
+		}
+		if nfi, err := dir.Lstat(name); err == nil && os.SameFile(fi, nfi) {
+			f.tops.owned.Store(top, fi)
+			return nil
+		}
+	}
+	if _, logged := f.tops.refused.LoadOrStore(top, true); !logged {
+		slog.Error("reserved directory exists under another name: not used", "dir", top, "name", Reserved)
+	}
+	return ErrForbidden
 }
 
 // filesystemTop returns the topmost ancestor of dir (or dir itself) on the
@@ -133,8 +198,19 @@ func (f *FS) absent(p string) error {
 
 // copyTree copies from to to (which must not exist), preserving modes and
 // modification times; symlinks are copied as links. Special files are
-// skipped. On failure it removes what it created.
-func (f *FS) copyTree(from, to string) (err error) {
+// skipped, and so are the reserved directories of a filesystem mounted inside
+// the tree, which removeTree leaves in place. On failure it removes what it
+// created.
+func (f *FS) copyTree(from, to string) error {
+	pfi, err := f.lstat(Parent(from))
+	if err != nil {
+		return err
+	}
+	return f.copyEntry(from, to, pfi)
+}
+
+// copyEntry is copyTree for an entry of the directory that pfi describes.
+func (f *FS) copyEntry(from, to string, pfi fs.FileInfo) (err error) {
 	fi, err := f.lstat(from)
 	if err != nil {
 		return err
@@ -168,11 +244,12 @@ func (f *FS) copyTree(from, to string) (err error) {
 		if err != nil {
 			return err
 		}
+		top := otherFilesystem(pfi, fi)
 		for _, name := range names {
-			if IsReservedName(name) {
-				continue // trash and staged uploads of a nested filesystem stay where they are
+			if top && IsReservedName(name) {
+				continue // trash, staged uploads and snapshots of a nested filesystem stay where they are
 			}
-			if err := f.copyTree(Join(from, name), Join(to, name)); err != nil {
+			if err := f.copyEntry(Join(from, name), Join(to, name), fi); err != nil {
 				return err
 			}
 		}
@@ -213,10 +290,79 @@ func (f *FS) copyFile(from, to string, fi fs.FileInfo) (err error) {
 	return f.touch(to, fi.Mode().Perm(), fi.ModTime())
 }
 
+// removeTree removes the entry name of the open directory dir with everything
+// below it; a symlink is removed, not followed. It leaves one thing alone: a
+// reserved directory at the top of another filesystem inside the tree (a
+// dataset mounted there). That is the trash and the staged uploads of that
+// filesystem, which copyTree does not take along either, or its snapshot
+// directory, where removing a directory destroys a snapshot. The directories
+// that lead to it stay too, and the error says so.
+func removeTree(dir *os.Root, name string) error {
+	pfi, err := dir.Stat(".")
+	if err != nil {
+		return err
+	}
+	return removeEntry(dir, name, pfi)
+}
+
+// removeEntry is removeTree for an entry of dir, which pfi describes.
+func removeEntry(dir *os.Root, name string, pfi fs.FileInfo) error {
+	// As RemoveAll: a file, a link or an empty directory goes at once, and
+	// what is not there is no error.
+	rmErr := dir.Remove(name)
+	if rmErr == nil || errors.Is(rmErr, fs.ErrNotExist) {
+		return nil
+	}
+	fi, err := dir.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil || !fi.IsDir() {
+		return rmErr
+	}
+	sub, err := enter(dir, name, fi)
+	if err != nil {
+		return err
+	}
+	names, err := readNames(sub)
+	top := otherFilesystem(pfi, fi)
+	kept := false
+	for _, n := range names {
+		if top && IsReservedName(n) {
+			kept = true
+			continue
+		}
+		// Like RemoveAll, go on after a failure and report the first.
+		if rerr := removeEntry(sub, n, fi); rerr != nil && err == nil {
+			err = rerr
+		}
+	}
+	_ = sub.Close()
+	switch {
+	case err != nil:
+		return err
+	case kept:
+		return fmt.Errorf("%w: %s holds the reserved directories of a mounted filesystem", ErrForbidden, name)
+	}
+	return dir.Remove(name)
+}
+
+// otherFilesystem reports whether the directory fi is on another filesystem
+// than its parent directory, that is, the top of one mounted there. Tests
+// replace it to simulate a mount.
+var otherFilesystem = func(parent, fi fs.FileInfo) bool {
+	pdev, ok := deviceID(parent)
+	if !ok {
+		return false
+	}
+	dev, ok := deviceID(fi)
+	return ok && dev != pdev
+}
+
 // newID returns a random identifier for trash entries and temporary copies.
 func newID() string { return auth.NewToken(12) }
 
-// hasReserved reports whether any component of the cleaned path p is Reserved.
+// hasReserved reports whether any component of the cleaned path p is a
+// reserved name.
 func hasReserved(p string) bool {
 	for c := range strings.SplitSeq(p, "/") {
 		if IsReservedName(c) {
@@ -226,13 +372,20 @@ func hasReserved(p string) bool {
 	return false
 }
 
-// aliasesReserved reports whether fi, the entry name in dir, is dir's
-// Reserved directory under another name (a Windows 8.3 short name such as
-// FILEBR~1).
-func (f *FS) aliasesReserved(dir, name string, fi fs.FileInfo) bool {
-	if !strings.Contains(name, "~") || !fi.IsDir() {
+// aliasesReserved reports whether fi, an entry of the open directory dir, is
+// one of dir's reserved directories under a name that IsReservedName does not
+// know: a Windows 8.3 short name such as FILEBR~1, or whatever else this
+// filesystem takes for the same entry. The filesystem itself is asked, by
+// looking up each reserved name next to the entry.
+func aliasesReserved(dir *os.Root, fi fs.FileInfo) bool {
+	if !fi.IsDir() {
 		return false
 	}
-	rfi, err := f.root.Lstat(osPath(Join(dir, Reserved)))
-	return err == nil && os.SameFile(fi, rfi)
+	for _, n := range *reservedNames.Load() {
+		rfi, err := dir.Lstat(n.name)
+		if err == nil && os.SameFile(fi, rfi) {
+			return true
+		}
+	}
+	return false
 }

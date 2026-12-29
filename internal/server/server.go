@@ -139,6 +139,8 @@ func New(d Deps) (*Server, error) {
 		appMux:         http.NewServeMux(),
 		shareMux:       http.NewServeMux(),
 	}
+	// Snapshots are read by the versions handlers only, never browsed.
+	files.ReserveSnapshots(cfg.SnapshotsDir)
 	if s.shares.DefaultExpiry <= 0 || s.shares.DefaultExpiry > s.shares.MaxExpiry {
 		s.shares.DefaultExpiry = s.shares.MaxExpiry
 	}

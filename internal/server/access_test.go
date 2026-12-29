@@ -154,6 +154,99 @@ func TestEarlierVersions(t *testing.T) {
 	expect(t, c.do("GET", "/api/files/versions?path=other/secret.txt", nil), 404)
 }
 
+// Snapshots are for the versions handlers alone. A grant or a share link at
+// the top of a dataset does not browse them, where everything the folder ever
+// held is kept, and nothing is created or renamed in them.
+func TestSnapshotDirectoriesAreNotBrowsed(t *testing.T) {
+	h := newHarnessWith(t, func(c *config.Config) { c.SnapshotsDir = "snaps/daily" })
+	h.user("boss", "admin")
+	h.user("zoe", "user", store.Grant{Path: "ds", Permission: "write"})
+	write(t, h.root, "ds/live.txt", "live")
+	write(t, h.root, "ds/.zfs/snapshot/monday/old.txt", "DELETED SINCE")
+	write(t, h.root, "ds/snaps/old.txt", "DELETED SINCE")
+	write(t, h.root, "snaps/daily/monday/ds/live.txt", "an earlier version")
+	dirs := []string{"ds/.zfs", "ds/.zfs/snapshot", "ds/.zfs/snapshot/monday", "ds/.ZFS/snapshot/monday", "ds/.zfs./snapshot/monday",
+		"ds/.zf%C5%BF/snapshot/monday", "ds/snaps", "snaps", "snaps/daily/monday/ds"}
+	clients := map[string]*client{}
+	for _, name := range []string{"boss", "zoe"} {
+		c := h.login(name)
+		clients[name] = c
+		for _, dir := range dirs {
+			for _, u := range []string{"/api/files?path=" + dir, "/api/files/download?path=" + dir + "/old.txt", "/api/files/zip?paths=" + dir,
+				"/api/thumb?path=" + dir + "/old.txt", "/api/files/sizes?path=" + dir} {
+				if rec := c.do("GET", u, nil); rec.Code < 400 || strings.Contains(rec.Body.String(), "DELETED SINCE") {
+					t.Errorf("%s: GET %s: %d %q", name, u, rec.Code, rec.Body.String())
+				}
+			}
+			if rec := c.do("POST", "/api/files/mkdir", map[string]string{"path": dir, "name": "mine"}); rec.Code < 400 {
+				t.Errorf("%s: mkdir in %s: %d", name, dir, rec.Code)
+			}
+			if rec := c.do("POST", "/api/files/rename", map[string]string{"path": dir, "name": "renamed"}); rec.Code < 400 {
+				t.Errorf("%s: rename of %s: %d", name, dir, rec.Code)
+			}
+			if rec := c.do("POST", "/api/files/move", map[string]any{"paths": []string{"ds/live.txt"}, "dest": dir}); rec.Code < 400 {
+				t.Errorf("%s: move into %s: %d", name, dir, rec.Code)
+			}
+			if rec := c.do("POST", "/api/files/delete", map[string]any{"paths": []string{dir}}); rec.Code < 400 {
+				t.Errorf("%s: delete of %s: %d", name, dir, rec.Code)
+			}
+			if rec := c.do("POST", "/api/shares", map[string]any{"path": dir}); rec.Code < 400 {
+				t.Errorf("%s: share of %s: %d", name, dir, rec.Code)
+			}
+		}
+		for _, bad := range []string{".zfs", ".ZFS", "snaps", "Snaps."} {
+			if rec := c.do("POST", "/api/files/mkdir", map[string]string{"path": "ds", "name": bad}); rec.Code < 400 {
+				t.Errorf("%s: mkdir %q: %d", name, bad, rec.Code)
+			}
+			if rec := c.do("POST", "/api/files/rename", map[string]string{"path": "ds/live.txt", "name": bad}); rec.Code < 400 {
+				t.Errorf("%s: rename to %q: %d", name, bad, rec.Code)
+			}
+		}
+		list := c.do("GET", "/api/files?path=ds", nil)
+		if list.Code != 200 || !strings.Contains(list.Body.String(), "live.txt") || strings.Contains(list.Body.String(), "zfs") ||
+			strings.Contains(list.Body.String(), "snaps") {
+			t.Errorf("%s: listing: %d %s", name, list.Code, list.Body.String())
+		}
+		if rec := c.do("GET", "/api/files/zip?paths=ds", nil); rec.Code != 200 || strings.Contains(rec.Body.String(), "DELETED SINCE") {
+			t.Errorf("%s: zip holds snapshots (%d)", name, rec.Code)
+		}
+		if rec := c.do("GET", "/api/search?q=old&path=ds", nil); strings.Contains(rec.Body.String(), "old.txt") {
+			t.Errorf("%s: search finds snapshots: %s", name, rec.Body.String())
+		}
+		// The versions of a file the user may read are still to be had.
+		if rec := c.do("GET", "/api/files/version?path=ds/live.txt&snapshot=monday", nil); rec.Code != 200 || rec.Body.String() != "an earlier version" {
+			t.Errorf("%s: version: %d %q", name, rec.Code, rec.Body.String())
+		}
+	}
+	for _, p := range []string{"ds/.zfs/snapshot/mine", "ds/.zfs/snapshot/renamed", "ds/renamed", "ds/.zfs/snapshot/live.txt", "ds/snaps/mine", "snaps/mine"} {
+		if _, err := os.Lstat(filepath.Join(h.root, filepath.FromSlash(p))); err == nil {
+			t.Errorf("%s was created", p)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.root, "ds", ".zfs", "snapshot", "monday", "old.txt")); err != nil {
+		t.Errorf("the snapshot was touched: %v", err)
+	}
+
+	// A link to the dataset's folder serves the folder as it is now.
+	created := decode[map[string]any](t, clients["zoe"].do("POST", "/api/shares", map[string]any{"path": "ds"}))
+	token := strings.TrimPrefix(created["url"].(string), shareOrigin+"/s/")
+	s := h.share()
+	for _, u := range []string{"/api/list?path=.zfs", "/api/list?path=.zfs/snapshot/monday", "/api/list?path=.ZFS/snapshot/monday", "/api/list?path=snaps",
+		"/file?path=.zfs/snapshot/monday/old.txt", "/file?path=.zfs%20/snapshot/monday/old.txt", "/file?path=snaps/old.txt",
+		"/thumb?path=.zfs/snapshot/monday/old.txt"} {
+		if rec := s.do("GET", "/s/"+token+u, nil); rec.Code < 400 || strings.Contains(rec.Body.String(), "DELETED SINCE") {
+			t.Errorf("share %s: %d %q", u, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := s.do("GET", "/s/"+token+"/api/list", nil); rec.Code != 200 || strings.Contains(rec.Body.String(), "zfs") || strings.Contains(rec.Body.String(), "snaps") {
+		t.Errorf("share listing: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := s.do("GET", "/s/"+token+"/zip", nil); rec.Code != 200 || strings.Contains(rec.Body.String(), "DELETED SINCE") {
+		t.Errorf("share zip holds snapshots (%d)", rec.Code)
+	}
+	expect(t, s.do("GET", "/s/"+token+"/file?path=live.txt", nil), 200)
+}
+
 // Without snapshots_dir there are no versions, and a snapshot name is never
 // taken for a folder of live files.
 func TestVersionsWithoutSnapshots(t *testing.T) {

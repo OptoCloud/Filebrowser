@@ -23,6 +23,8 @@ type FS struct {
 	// renameMu makes "target absent, then rename" one step for this process
 	// (see renameNoReplace).
 	renameMu sync.Mutex
+	// tops is what ownReserved knows of the Reserved directories.
+	tops reservedTops
 }
 
 // Central reserved directories. Trash and staged uploads may also live in a
@@ -41,14 +43,20 @@ func OpenFS(dir string) (*FS, error) {
 	if err != nil {
 		return nil, err
 	}
+	fsys := &FS{root: root, dir: abs}
+	fsys.rename = fsys.renameAt
+	// Made here, or found under a reserved name: a directory that the
+	// filesystem merely takes for Reserved is not hidden by any walk.
+	if err := fsys.ownReserved(""); err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("create %s: %w", Reserved, err)
+	}
 	for _, d := range []string{TrashDir, UploadsDir, Reserved + "/tmp"} {
 		if err := root.MkdirAll(d, 0o750); err != nil {
 			_ = root.Close()
 			return nil, fmt.Errorf("create %s: %w", d, err)
 		}
 	}
-	fsys := &FS{root: root, dir: abs}
-	fsys.rename = fsys.renameAt
 	return fsys, nil
 }
 
@@ -235,9 +243,10 @@ func (f *FS) RemoveAll(p string) error {
 }
 
 // removeAll removes the entry at p with everything below it; a symlink is
-// removed, not followed.
+// removed, not followed. The reserved directories of a filesystem mounted
+// below p are left in place (see removeTree).
 func (f *FS) removeAll(p string) error {
-	return f.in(p, func(dir *os.Root, name string) error { return dir.RemoveAll(name) })
+	return f.in(p, removeTree)
 }
 
 // UniquePath returns p, or "name (n).ext" in the same directory if p exists.

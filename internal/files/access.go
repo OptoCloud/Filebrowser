@@ -37,7 +37,12 @@ func AccessFor(ctx context.Context, st *store.Store, u *store.User) (*Access, er
 	return &Access{Admin: u.IsAdmin(), Grants: grants}, nil
 }
 
+// Perm returns what a may do at p. Reserved names are in nobody's access, an
+// admin's included: a check that is not followed by Resolve still refuses them.
 func (a *Access) Perm(p string) Perm {
+	if hasReserved(p) {
+		return PermNone
+	}
 	if a.Admin {
 		return PermWrite
 	}
