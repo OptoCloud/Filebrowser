@@ -25,6 +25,13 @@ func TestRedactPath(t *testing.T) {
 		"/s/abc/file": "/s/***/file", "/x/tok/name": "/x/***/name", "/invite/tok": "/invite/***", "/api/files": "/api/files",
 		// Paths the mux redirects to the clean one, which names the token.
 		"//s/abc/file": "/s/***/file", "/./invite/tok": "/invite/***", "/a/../x/tok/name": "/x/***/name",
+		// Also where the path looks like a token path as it is, with
+		// something else in the token's place.
+		"/s/./tok/file": "/s/***/file", "/s/a/../tok/file": "/s/***/file", "/s/../s/tok": "/s/***",
+		"/x/./tok/name": "/x/***/name", "/invite/./tok": "/invite/***", "/s//tok/file": "/s/***/file",
+		"/s/a/../../x/tok/name": "/x/***/name", "/s/tok/": "/s/***/", "/s/./tok/": "/s/***/",
+		// What cleans to no token path keeps what it began with hidden.
+		"/s/tok/../..": "/s/***/../..", "/invite/tok/..": "/invite/***/..",
 		// Not a token, and logged as it came.
 		"//api//files": "//api//files", "/files/s/abc": "/files/s/abc", "/": "/", "": "",
 	} {
@@ -45,6 +52,9 @@ func TestRedactURL(t *testing.T) {
 		"https://user:pw@share.example/s/abc":              "https://share.example/s/***",
 		"https://share.example/%73/abc/file":               "https://share.example/s/***/file",
 		"https://share.example//s/abc/file":                "https://share.example/s/***/file",
+		"https://share.example/s/./abc/file":               "https://share.example/s/***/file",
+		"https://share.example/s/a/../abc":                 "https://share.example/s/***",
+		"https://share.example/s/%2e/abc/file":             "https://share.example/s/***/file",
 		"//share.example/s/abc":                            "//share.example/s/***",
 		"/s/abc/file?password=hunter2":                     "/s/***/file",
 		"https://files.example/files/docs?token=secret":    "https://files.example/files/docs",

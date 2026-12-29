@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"strings"
 
 	"filebrowser/internal/files"
 	"filebrowser/internal/store"
@@ -63,15 +64,21 @@ var (
 
 // RedactPath hides bearer tokens in a URL path before it is logged.
 func RedactPath(p string) string {
-	if tokenInPath.MatchString(p) {
-		return tokenInPath.ReplaceAllString(p, "/$1/***")
-	}
-	// "//s/<token>" and "/./s/<token>" are answered with a redirect to the
-	// path they clean to, so they name the token as well.
-	if clean := path.Clean("/" + p); clean != p && tokenInPath.MatchString(clean) {
+	// The token is looked for where the request ends up: a path that is not
+	// clean is answered with a redirect to the one it cleans to, so
+	// "//s/<token>", "/./s/<token>", "/s/./<token>" and "/s/a/../<token>" all
+	// name the token, and only the last two look like a token path as they
+	// are (with "." or "a" in the token's place). Such a path is logged as
+	// what it cleans to.
+	if clean := path.Clean("/" + p); tokenInPath.MatchString(clean) {
+		if strings.HasSuffix(p, "/") {
+			clean += "/"
+		}
 		return tokenInPath.ReplaceAllString(clean, "/$1/***")
 	}
-	return p
+	// What cleans to something else ("/s/<token>/../..") or is no token path
+	// is logged as it came, without what stands where a token would.
+	return tokenInPath.ReplaceAllString(p, "/$1/***")
 }
 
 // RedactURL makes an address that came from outside (a browser's report)
