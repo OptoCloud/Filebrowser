@@ -1,8 +1,10 @@
 package files
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -223,33 +225,50 @@ func (s *Service) purge(ctx context.Context, item *store.TrashItem) error {
 	return s.Store.DeleteTrash(ctx, item.ID)
 }
 
+// PurgeAll permanently deletes everything in the user's trash. An item that
+// cannot be purged does not keep the others (see purgeEach).
 func (s *Service) PurgeAll(ctx context.Context, userID int64) error {
 	items, err := s.Store.TrashItems(ctx, userID)
 	if err != nil {
 		return err
 	}
-	for _, it := range items {
-		if err := s.purge(ctx, it); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err = s.purgeEach(ctx, items)
+	return err
 }
 
-// PurgeOlderThan permanently deletes trash items trashed before cutoff.
+// PurgeOlderThan permanently deletes trash items trashed before cutoff, and
+// returns how many. An item that cannot be purged does not keep the others
+// (see purgeEach).
 func (s *Service) PurgeOlderThan(ctx context.Context, cutoff time.Time) (int, error) {
 	items, err := s.Store.TrashOlderThan(ctx, cutoff)
 	if err != nil {
 		return 0, err
 	}
+	return s.purgeEach(ctx, items)
+}
+
+// purgeEach purges items and returns how many of them are gone, with the
+// first error if some are not. It goes on past an item that fails: one that
+// can never be purged (a tree holding the reserved directories of a
+// filesystem mounted in it, which removeTree leaves in place) would otherwise
+// stop every purge at the same place, and the trash of everyone listed after
+// it would only grow. Such an item stays listed, to be restored or purged
+// once what holds it is gone. Only a ctx that has ended stops the rest.
+func (s *Service) purgeEach(ctx context.Context, items []*store.TrashItem) (int, error) {
+	var first error
 	n := 0
 	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return n, cmp.Or(first, err)
+		}
 		if err := s.purge(ctx, it); err != nil {
-			return n, err
+			slog.Warn("trash item not purged", "id", it.ID, "user", it.UserID, "path", it.OriginalPath, "err", err)
+			first = cmp.Or(first, err)
+			continue
 		}
 		n++
 	}
-	return n, nil
+	return n, first
 }
 
 // Usage returns the bytes stored in the user's writable grants plus the

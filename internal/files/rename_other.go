@@ -16,3 +16,11 @@ func (f *FS) renameAt(from, to string) error {
 	}
 	return f.root.Rename(osPath(from), osPath(to))
 }
+
+// osPath converts a cleaned path to the form os.Root expects.
+func osPath(p string) string {
+	if p == "" {
+		return "."
+	}
+	return p
+}

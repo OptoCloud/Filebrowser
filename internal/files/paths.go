@@ -358,11 +358,3 @@ func Base(p string) string {
 	}
 	return path.Base(p)
 }
-
-// osPath converts a cleaned path to the form os.Root expects.
-func osPath(p string) string {
-	if p == "" {
-		return "."
-	}
-	return p
-}

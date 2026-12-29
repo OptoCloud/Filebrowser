@@ -486,6 +486,93 @@ func TestOwnReserved(t *testing.T) {
 	}
 }
 
+// On a filesystem that takes a spelling IsReservedName does not know for
+// Reserved, whoever may write at the top of a mount can make that directory
+// first. It is listed, zipped and searched like any folder, so it is not
+// taken for the reserved one: nothing is put in it, trash and staged uploads
+// go to the central directory, and as files_root's own it stops the start.
+func TestOwnReservedRefusesAlias(t *testing.T) {
+	f, dir := newFS(t)
+	theirs := filepath.Join(dir, "mnt", Reserved)
+	if err := os.MkdirAll(theirs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Join(dir, "mnt", "x"), 0o755)
+	// As long as it is listed under a reserved name it is the reserved one.
+	if err := f.ownReserved("mnt"); err != nil {
+		t.Fatalf("a directory listed as %s: %v", Reserved, err)
+	}
+	f.tops.owned.Delete("mnt")
+
+	// No filesystem at hand folds a name that IsReservedName does not: the
+	// directory that Reserved leads to is made to be listed under one here.
+	known := listedReserved
+	listedReserved = func(name string) bool { return name != Reserved && known(name) }
+	t.Cleanup(func() { listedReserved = known })
+	for range 2 { // refused, and not remembered as in order
+		if err := f.ownReserved("mnt"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("ownReserved of a directory under another spelling: %v", err)
+		}
+		if _, ok := f.tops.owned.Load("mnt"); ok {
+			t.Fatal("remembered as the reserved directory")
+		}
+	}
+	// A reserved name beside it that is not the same directory changes nothing.
+	os.Mkdir(filepath.Join(dir, "mnt", ".zfs"), 0o755)
+	if err := f.ownReserved("mnt"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("beside another reserved name: %v", err)
+	}
+
+	// With mnt the top of a filesystem, what is deleted or uploaded in it
+	// goes to the central directory, as on a mount that cannot be written.
+	f.top = func(d string) (string, bool) {
+		if d == "mnt" || strings.HasPrefix(d, "mnt/") {
+			return "mnt", true
+		}
+		return "", true
+	}
+	for _, sub := range []string{"trash", "uploads", "tmp"} {
+		if got, same := f.ReservedDir("mnt/x", sub); got != Reserved+"/"+sub || same {
+			t.Errorf("ReservedDir(mnt/x, %s) = %q, %v; want the central directory", sub, got, same)
+		}
+	}
+	if names, err := os.ReadDir(theirs); err != nil || len(names) != 0 {
+		t.Errorf("something was put in the directory: %v, %v", names, err)
+	}
+	// Elsewhere nothing changes.
+	if got, same := f.ReservedDir("other", "trash"); got != TrashDir || !same {
+		t.Errorf("ReservedDir(other) = %q, %v", got, same)
+	}
+
+	// The seam is what refuses: put back, the same top is in order again.
+	listedReserved = known
+	if got, same := f.ReservedDir("mnt/x", "trash"); got != "mnt/"+TrashDir || !same {
+		t.Errorf("ReservedDir(mnt/x) with the name known = %q, %v", got, same)
+	}
+
+	// files_root's own: the server does not start on it.
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, Reserved), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	listedReserved = func(name string) bool { return name != Reserved && known(name) }
+	if started, err := OpenFS(root); !errors.Is(err, ErrForbidden) {
+		if err == nil {
+			started.Close()
+		}
+		t.Errorf("OpenFS on a files_root whose %s is listed under another spelling: %v", Reserved, err)
+	}
+	if names, err := os.ReadDir(filepath.Join(root, Reserved)); err != nil || len(names) != 0 {
+		t.Errorf("OpenFS put something in the directory: %v, %v", names, err)
+	}
+	listedReserved = known
+	started, err := OpenFS(root)
+	if err != nil {
+		t.Fatalf("OpenFS with the name known: %v", err)
+	}
+	started.Close()
+}
+
 // mountAt makes the directories of the given name pass for the top of a
 // filesystem mounted there, for one test.
 func mountAt(t *testing.T, name string) {
@@ -598,6 +685,104 @@ func TestRemoveTreeSparesMountedReserved(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(dir, "b", "folder", filepath.FromSlash(p))); err == nil {
 			t.Errorf("%s was copied", p)
 		}
+	}
+}
+
+// A trash item that can never be purged (its tree holds the reserved
+// directories of a filesystem mounted in it) stays in the trash, and does not
+// keep the items around it there: neither the retention purge, which goes
+// through everyone's trash, nor "empty trash".
+func TestPurgeGoesOnPastAnItemThatCannotBePurged(t *testing.T) {
+	mountAt(t, "ds")
+	f, dir := newFS(t)
+	st := storetest.New(t)
+	ctx := context.Background()
+	s := NewService(f, st)
+	a := &Access{Admin: true}
+	var users []*store.User
+	for _, name := range []string{"ann", "bob"} {
+		u, err := st.CreateUser(ctx, name, "", "user", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		users = append(users, u)
+	}
+	// Each round trashes one tree that holds a mounted dataset with its own
+	// trash, with an ordinary item before and after it and one of another
+	// user: whatever the order they are listed in, the stuck one has
+	// neighbours on both sides.
+	trash := func(round string) (stuck *store.TrashItem, others []*store.TrashItem) {
+		t.Helper()
+		del := func(u *store.User, p string) *store.TrashItem {
+			t.Helper()
+			items, err := s.Delete(ctx, u.ID, a, []string{p})
+			if err != nil || len(items) != 1 {
+				t.Fatalf("Delete(%s): %v", p, err)
+			}
+			return items[0]
+		}
+		for _, p := range []string{"before.txt", "folder/ds/live.txt", "folder/ds/" + Reserved + "/trash/id/theirs.txt", "after.txt", "bobs.txt"} {
+			mkfile(t, dir, round+"/"+p)
+		}
+		others = append(others, del(users[0], round+"/before.txt"))
+		stuck = del(users[0], round+"/folder")
+		others = append(others, del(users[0], round+"/after.txt"), del(users[1], round+"/bobs.txt"))
+		return stuck, others
+	}
+	check := func(stuck *store.TrashItem, others []*store.TrashItem) {
+		t.Helper()
+		for _, it := range others {
+			if _, err := st.TrashItem(ctx, it.UserID, it.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("%s is still listed in the trash: %v", it.OriginalPath, err)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(it.TrashPath))); err == nil {
+				t.Errorf("%s is still on disk", it.OriginalPath)
+			}
+		}
+		// What could not go is still there to be restored, and still counted.
+		if _, err := st.TrashItem(ctx, stuck.UserID, stuck.ID); err != nil {
+			t.Errorf("the item that was not purged is no longer listed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(stuck.TrashPath), "ds", Reserved, "trash", "id", "theirs.txt")); err != nil {
+			t.Errorf("the mounted dataset's own trash was removed: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(stuck.TrashPath), "ds", "live.txt")); err == nil {
+			t.Error("the purge left the dataset's files")
+		}
+	}
+
+	stuck, others := trash("retention")
+	n, err := s.PurgeOlderThan(ctx, time.Now().Add(time.Hour))
+	if !errors.Is(err, ErrForbidden) || n != len(others) {
+		t.Errorf("PurgeOlderThan = %d, %v; want %d purged and the refusal", n, err, len(others))
+	}
+	check(stuck, others)
+	// The next run finds only the one that stays, and says so again.
+	if n, err := s.PurgeOlderThan(ctx, time.Now().Add(time.Hour)); !errors.Is(err, ErrForbidden) || n != 0 {
+		t.Errorf("second PurgeOlderThan = %d, %v", n, err)
+	}
+
+	stuck2, others := trash("empty")
+	if err := s.PurgeAll(ctx, users[0].ID); !errors.Is(err, ErrForbidden) {
+		t.Errorf("PurgeAll: %v", err)
+	}
+	check(stuck2, others[:2])
+	if _, err := st.TrashItem(ctx, users[1].ID, others[2].ID); err != nil {
+		t.Errorf("PurgeAll took another user's trash: %v", err)
+	}
+
+	// A purge that is cancelled stops; one that fails for an item goes on.
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	if n, err := s.PurgeOlderThan(ctx, time.Now().Add(time.Hour)); !errors.Is(err, ErrForbidden) || n != 1 {
+		t.Errorf("PurgeOlderThan of the rest = %d, %v", n, err)
+	}
+	items, err := st.TrashOlderThan(ctx, time.Now().Add(time.Hour))
+	if err != nil || len(items) != 2 {
+		t.Fatalf("left in the trash: %d, %v", len(items), err)
+	}
+	if n, err := s.purgeEach(gone, items); !errors.Is(err, context.Canceled) || n != 0 {
+		t.Errorf("purgeEach after cancellation = %d, %v", n, err)
 	}
 }
 

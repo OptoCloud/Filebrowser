@@ -28,7 +28,7 @@ import (
 // layout cannot be detected (no device ids on this platform) or the directory
 // cannot be created there, the central one below files_root is returned.
 func (f *FS) ReservedDir(dir, sub string) (string, bool) {
-	top, known := f.filesystemTop(dir)
+	top, known := f.top(dir)
 	if top != "" {
 		p := Join(top, Reserved+"/"+sub)
 		err := f.ownReserved(top)
@@ -92,7 +92,7 @@ func (f *FS) ownReserved(top string) error {
 		return mapErr(err)
 	}
 	for _, name := range names {
-		if !IsReservedName(name) {
+		if !listedReserved(name) {
 			continue
 		}
 		if nfi, err := dir.Lstat(name); err == nil && os.SameFile(fi, nfi) {
@@ -105,6 +105,12 @@ func (f *FS) ownReserved(top string) error {
 	}
 	return ErrForbidden
 }
+
+// listedReserved is IsReservedName for the names that ownReserved finds
+// listed at a top. Tests replace it to simulate a filesystem that stores the
+// directory it takes for Reserved under a spelling IsReservedName does not
+// know.
+var listedReserved = IsReservedName
 
 // filesystemTop returns the topmost ancestor of dir (or dir itself) on the
 // same filesystem as dir, "" for files_root. A dir that does not exist yet

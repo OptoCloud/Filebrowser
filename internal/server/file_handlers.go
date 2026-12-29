@@ -301,7 +301,10 @@ func (s *Server) handleTrashPurge(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := httpx.IdentityFrom(ctx)
 	if req.All {
+		// An item that cannot be purged does not keep the others: what could
+		// go is gone, and is recorded, also when the request fails for it.
 		if err := s.files.PurgeAll(ctx, id.User.ID); err != nil {
+			s.audit.Log(ctx, audit.FilePurge, "*", map[string]any{"incomplete": true})
 			httpx.FileError(w, r, err)
 			return
 		}

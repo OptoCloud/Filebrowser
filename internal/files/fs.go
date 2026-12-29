@@ -25,6 +25,9 @@ type FS struct {
 	renameMu sync.Mutex
 	// tops is what ownReserved knows of the Reserved directories.
 	tops reservedTops
+	// top is filesystemTop; tests replace it to simulate a filesystem mounted
+	// below files_root.
+	top func(dir string) (top string, ok bool)
 }
 
 // Central reserved directories. Trash and staged uploads may also live in a
@@ -45,6 +48,7 @@ func OpenFS(dir string) (*FS, error) {
 	}
 	fsys := &FS{root: root, dir: abs}
 	fsys.rename = fsys.renameAt
+	fsys.top = fsys.filesystemTop
 	// Made here, or found under a reserved name: a directory that the
 	// filesystem merely takes for Reserved is not hidden by any walk.
 	if err := fsys.ownReserved(""); err != nil {

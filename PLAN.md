@@ -45,7 +45,7 @@ internet -> Cloudflare Tunnel -> Go binary (unprivileged LXC on pve01)
 - Upload: resumable chunked uploads via tus (`tusd` + Uppy or `tus-js-client`). Required because Cloudflare caps request bodies at 100 MB.
 - Download: single files with range support (`http.ServeContent`), folders as streamed zip.
 - File operations: create folder, rename, move, delete to trash, multi-select.
-- Trash with auto-purge after N days.
+- Trash with auto-purge after N days. An item that cannot be purged (it holds a filesystem mounted below `files_root`, whose own reserved directory is never removed) stays listed and does not hold up the purge of the others.
 - Share links: file or folder, expiry, optional password, revocable, optional download limit, upload-only "drop" links.
 - Users: admin/user roles, per-user root folder and/or folder grants (read / read-write).
 - Quotas: ZFS dataset quota; optional per-user quota in the app.
