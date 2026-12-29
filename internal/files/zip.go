@@ -15,14 +15,27 @@ import (
 // paths); allow is consulted for the real target of every symlinked file found
 // while walking. Media is usually already compressed, so entries are stored,
 // not deflated.
-func (f *FS) WriteZip(ctx context.Context, w io.Writer, paths []string, allow func(real string) bool) error {
+//
+// A zip is read at the pace of whoever downloads it, and each directory is
+// listed and each file opened only when the walk reaches it: what authorized
+// the paths can stop being true long before the end. So valid (if not nil) is
+// asked before every entry and again and again while a large one is copied,
+// and its error ends the zip there. It is called often; the caller decides
+// how often it is worth looking.
+func (f *FS) WriteZip(ctx context.Context, w io.Writer, paths []string, allow func(real string) bool, valid func() error) error {
+	still := func() error {
+		if err := ctx.Err(); err != nil || valid == nil {
+			return err
+		}
+		return valid()
+	}
 	zw := zip.NewWriter(w)
 	seen := map[string]bool{}
 	for _, p := range paths {
 		prefix := Parent(p)
 		err := f.walk(p, func(name, base string, fi fs.FileInfo, open func() (*os.File, error)) error {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if err := still(); err != nil {
+				return err
 			}
 			if IsReservedName(base) {
 				if fi.IsDir() {
@@ -78,7 +91,7 @@ func (f *FS) WriteZip(ctx context.Context, w io.Writer, paths []string, allow fu
 			if err != nil {
 				return err
 			}
-			_, err = io.Copy(dst, src)
+			_, err = io.Copy(checkedWriter{dst, still}, src)
 			return err
 		})
 		if err != nil {
@@ -86,6 +99,19 @@ func (f *FS) WriteZip(ctx context.Context, w io.Writer, paths []string, allow fu
 		}
 	}
 	return zw.Close()
+}
+
+// checkedWriter writes only while check has no objection.
+type checkedWriter struct {
+	w     io.Writer
+	check func() error
+}
+
+func (c checkedWriter) Write(p []byte) (int, error) {
+	if err := c.check(); err != nil {
+		return 0, err
+	}
+	return c.w.Write(p)
 }
 
 // Search walks the readable tree under start and returns entries whose name

@@ -187,14 +187,8 @@ func serve(ctx context.Context, cfg config.Config, st *store.Store) error {
 	}
 	go srv.Janitor(ctx)
 
-	hs := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    64 << 10,
-		// No overall read/write timeouts: uploads and media streams are long-lived.
-	}
+	// With the timeouts for reading requests (see server.HTTPServer).
+	hs := srv.HTTPServer(cfg.Listen)
 	errc := make(chan error, 2)
 	if cfg.MetricsListen != "" {
 		ms := &http.Server{Addr: cfg.MetricsListen, Handler: srv.Metrics.Handler(version),

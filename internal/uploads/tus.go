@@ -23,6 +23,18 @@ func reject(status int, msg string) tushandler.Error {
 	return tushandler.NewError("ERR_FB_REJECTED", msg, status)
 }
 
+// refused is the rejection for an identity that did not hold when it was
+// asked for again (see httpx.Identity.Current).
+func refused(err error) tushandler.Error {
+	if ref, ok := errors.AsType[*httpx.Refusal](err); ok && ref.Status < http.StatusInternalServerError {
+		if ref.Status == http.StatusUnauthorized {
+			return reject(ref.Status, "unauthorized")
+		}
+		return reject(ref.Status, "forbidden")
+	}
+	return reject(http.StatusInternalServerError, "internal error")
+}
+
 // target validates upload metadata and returns the destination directory
 // (relative to files_root) and file name. relativePath supports folder uploads.
 //
@@ -125,6 +137,17 @@ func (u *Uploads) appFinish(ev tushandler.HookEvent) (tushandler.HTTPResponse, e
 	if id == nil {
 		return tushandler.HTTPResponse{}, reject(http.StatusUnauthorized, "unauthorized")
 	}
+	// The identity is from before the body was read, which took as long as
+	// its sender made it take: place as who the request acts as now.
+	id, err := id.Current()
+	if err != nil {
+		no := refused(err)
+		if no.HTTPResponse.StatusCode < http.StatusInternalServerError {
+			// It cannot be finished any more: nothing of it is kept.
+			u.discard(ev.Context, ev.Upload)
+		}
+		return tushandler.HTTPResponse{}, no
+	}
 	final, err := u.place(ev, id.Access, "")
 	if err != nil {
 		return tushandler.HTTPResponse{}, err
@@ -180,6 +203,18 @@ func (u *Uploads) shareFinish(ev tushandler.HookEvent) (tushandler.HTTPResponse,
 	res, _ := ev.Context.Value(shareCtxKey{}).(*shares.Resolved)
 	if res == nil {
 		return tushandler.HTTPResponse{}, reject(http.StatusForbidden, "forbidden")
+	}
+	// The link was resolved before the body was read, which took as long as
+	// its sender made it take: it must still stand now (not revoked or
+	// expired, its owner still able to write there).
+	res, err := u.shares.Refresh(ev.Context, res)
+	if errors.Is(err, shares.ErrInvalid) {
+		// It cannot be finished any more: nothing of it is kept.
+		u.discard(ev.Context, ev.Upload)
+		return tushandler.HTTPResponse{}, reject(http.StatusNotFound, "share not found")
+	} else if err != nil {
+		slog.Error("resolve share again", "upload", ev.Upload.ID, "err", err)
+		return tushandler.HTTPResponse{}, reject(http.StatusInternalServerError, "internal error")
 	}
 	// What the file is, by its content: the name is the uploader's word.
 	if lim := u.shares.Limits(res.Share); len(lim.Types) > 0 {

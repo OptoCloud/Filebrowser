@@ -53,11 +53,12 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		raw = r.URL.Query()["paths"]
 	}
-	paths, ok := httpx.CleanPaths(w, r, raw)
+	asked, ok := httpx.CleanPaths(w, r, raw)
 	if !ok {
 		return
 	}
-	for i, p := range paths {
+	paths := make([]string, len(asked))
+	for i, p := range asked {
 		p, err := s.files.FS.Authorize(id.Access, p, files.PermRead)
 		if err != nil {
 			httpx.FileError(w, r, err)
@@ -69,7 +70,22 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	serveZip(w, r, s.files.FS, paths, func(real string) bool { return id.Access.Perm(real) >= files.PermRead })
+	// While the zip is made: the caller is still who they were, and may
+	// still read what was asked for, where it was.
+	valid := func() error {
+		now, err := id.Current()
+		if err != nil {
+			return err
+		}
+		for i, p := range asked {
+			if real, err := s.files.FS.Authorize(now.Access, p, files.PermRead); err != nil || real != paths[i] {
+				return files.ErrForbidden
+			}
+		}
+		id = now
+		return nil
+	}
+	s.serveZip(w, r, paths, func(real string) bool { return id.Access.Perm(real) >= files.PermRead }, valid)
 }
 
 func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {

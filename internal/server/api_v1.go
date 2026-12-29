@@ -4,6 +4,7 @@ import (
 	"errors"
 	"mime"
 	"net/http"
+	"os"
 	"slices"
 
 	"filebrowser/internal/audit"
@@ -30,6 +31,11 @@ func uploadError(w http.ResponseWriter, r *http.Request, err error) {
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "file too large")
 	case errors.Is(err, uploads.ErrQuota):
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "quota exceeded")
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		// The body stood still for too long (see stallReader): that is its
+		// sender's doing, and nothing waits for the rest of it.
+		w.Header().Set("Connection", "close")
+		httpx.Error(w, http.StatusRequestTimeout, "request body timed out")
 	default:
 		httpx.FileError(w, r, err)
 	}
@@ -114,6 +120,12 @@ func (s *Server) handlePostUpload(w http.ResponseWriter, r *http.Request) {
 		// One file: a link to it. Several: nothing sensible to link to.
 		if len(out) != 1 {
 			httpx.Error(w, http.StatusBadRequest, "share=1 takes one file")
+			return
+		}
+		// As who the request acts as now that its body is in, like the upload.
+		id, err := id.Current()
+		if err != nil {
+			httpx.FileError(w, r, err)
 			return
 		}
 		sh, tok, err := s.shares.Create(ctx, id, shares.CreateRequest{Path: out[0].Path})

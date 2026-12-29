@@ -493,7 +493,7 @@ func TestRealPathsDoNotFollowSwappedSymlinks(t *testing.T) {
 		t.Errorf("Size counted %d bytes behind symlinks", n)
 	}
 	var buf strings.Builder
-	if err := f.WriteZip(context.Background(), &buf, []string{"mine"}, func(string) bool { return false }); err != nil {
+	if err := f.WriteZip(context.Background(), &buf, []string{"mine"}, func(string) bool { return false }, nil); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(buf.String(), "theirs/") {

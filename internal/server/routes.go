@@ -78,7 +78,8 @@ func (s *Server) routes() {
 	// Large uploads through the bucket, when there is one (see uploads/r2.go).
 	if s.r2 != nil {
 		s.handle("/api/r2/", s.r2.App.ServeHTTP, token(capUpload))
-		s.shareMux.Handle("/_r2/", s.r2.Share)
+		// The link is resolved once the (small) request is all here.
+		s.shareMux.Handle("/_r2/", bodyFirst(s.r2.Share))
 	}
 
 	// Media.

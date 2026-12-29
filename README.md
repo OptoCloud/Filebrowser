@@ -44,6 +44,11 @@ shared library (`media:read`) are both just grants.
 TOTP is mandatory for admins and for anyone with a write grant (they can upload
 and create shares). Such users get a restricted session until they enroll.
 
+Access that ends (a logout, a disabled account, a removed grant, a revoked token
+or share link) ends for requests already under way too: an upload still being
+sent is not stored, and a zip being downloaded stops within seconds. Only a
+single file or stream that is already being sent runs to its end.
+
 ## Recent login and account recovery
 
 A session remembers when its user logged in, and keeps that time when it is

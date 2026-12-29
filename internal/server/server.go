@@ -75,6 +75,11 @@ type Server struct {
 	// share a bounded pool, which one account must not be able to fill.
 	ceremonyLimit *auth.RateLimiter
 	pending       *pendingLogins
+	// zipRecheck is how often a zip download is checked against what
+	// authorized it, and zipStall how long its reader may take nothing (see
+	// serveZip); bodyStall is how long an upload's body may stand still (see
+	// stallReader). Fields so that tests need not wait for them.
+	zipRecheck, zipStall, bodyStall time.Duration
 
 	// proxies are the trusted proxies: staticProxies from the configuration
 	// and, if it names them, Cloudflare's ranges as of cloudflareAt.
@@ -122,6 +127,9 @@ func New(d Deps) (*Server, error) {
 		passkeyLimit:   passkeyLogins.limiter(),
 		ceremonyLimit:  ceremonies.limiter(),
 		pending:        newPendingLogins(),
+		zipRecheck:     zipRecheck,
+		zipStall:       zipStallTimeout,
+		bodyStall:      bodyStallTimeout,
 		appMux:         http.NewServeMux(),
 		shareMux:       http.NewServeMux(),
 	}
@@ -187,4 +195,24 @@ func (s *Server) Handler() http.Handler {
 			http.Error(w, "unknown host", http.StatusMisdirectedRequest)
 		}
 	})))))
+}
+
+// HTTPServer is the server that answers on addr with Handler.
+//
+// ReadTimeout is how long any request has to arrive, body and all. Uploads
+// move that deadline along as their data comes in (see stallReader); nothing
+// else is given longer by default, so no handler can be held open on a body
+// that is dripped or never sent. It ends with the body: the server clears it
+// before it waits for the response to be written, so it does not cut
+// downloads and media streams short, which is also why there is no
+// WriteTimeout (a zip sets its own, see serveZip).
+func (s *Server) HTTPServer(addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: headerTimeout,
+		ReadTimeout:       bodyReadTimeout,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
 }

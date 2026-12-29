@@ -1,9 +1,13 @@
 package server
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"os"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -135,6 +139,123 @@ func (s *Server) csrf(origin string, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// How long a request may take to arrive. The headers have headerTimeout.
+// Then a body has bodyReadTimeout in all, unless it is an upload, which may
+// take as long as it needs while it keeps coming: it may only not stand
+// still for longer than bodyStallTimeout (tus uploads get the same from
+// tusd). The server sets bodyReadTimeout on every request (see HTTPServer),
+// so a handler that reads a body without thinking of time is bounded too.
+const (
+	headerTimeout    = 10 * time.Second
+	bodyReadTimeout  = 30 * time.Second
+	bodyStallTimeout = 60 * time.Second
+)
+
+// readBody reads the body of r (limited in size already) into memory, from
+// where r.Body then gives it: what follows deals with a request that has
+// arrived in full, and decides nothing on what was true while it had not. It
+// answers and returns false if the body is too large or does not arrive in
+// time.
+func readBody(w http.ResponseWriter, r *http.Request) bool {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout)) // unsupported in tests
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		// The deadline stays, so that nothing waits for the rest either.
+		w.Header().Set("Connection", "close")
+		switch _, tooLarge := errors.AsType[*http.MaxBytesError](err); {
+		case tooLarge:
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "request body too large")
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			httpx.Error(w, http.StatusRequestTimeout, "request body timed out")
+		default:
+			httpx.Error(w, http.StatusBadRequest, "invalid request body")
+		}
+		return false
+	}
+	_ = rc.SetReadDeadline(time.Time{})
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return true
+}
+
+// bodyFirst reads a request's body, of at most maxBody, before next sees the
+// request (see readBody): for handlers that decide who or what a request is
+// for before they read it.
+func bodyFirst(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+			if !readBody(w, r) {
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// stallReader is the body of an upload: it may take as long as it needs, but
+// a read that waits longer than stall (bodyStallTimeout) fails, and with it
+// the request. So a connection cannot be held open on a body that does not
+// come.
+type stallReader struct {
+	io.ReadCloser
+	rc    *http.ResponseController
+	stall time.Duration
+	done  bool
+}
+
+func (b *stallReader) Read(p []byte) (int, error) {
+	if !b.done {
+		_ = b.rc.SetReadDeadline(time.Now().Add(b.stall)) // unsupported in tests
+	}
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.done = true
+	}
+	if err == io.EOF {
+		// From the end of the body the server watches the connection itself,
+		// and a deadline left behind would end the request under the handler.
+		_ = b.rc.SetReadDeadline(time.Time{})
+	}
+	return n, err
+}
+
+// refusalRecorder takes the answer of a gate that is asked again while the
+// request is under way: the request's own response is not its to write.
+type refusalRecorder struct {
+	header http.Header
+	status int
+	body   []byte
+}
+
+func (r *refusalRecorder) Header() http.Header {
+	if r.header == nil {
+		r.header = http.Header{}
+	}
+	return r.header
+}
+
+func (r *refusalRecorder) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+}
+
+func (r *refusalRecorder) Write(b []byte) (int, error) {
+	r.WriteHeader(http.StatusOK)
+	r.body = append(r.body, b...)
+	return len(b), nil
+}
+
+// refusal is what the gate answered. A gate that let nobody through and said
+// nothing has refused all the same.
+func (r *refusalRecorder) refusal() *httpx.Refusal {
+	if r.status == 0 {
+		return &httpx.Refusal{Status: http.StatusInternalServerError}
+	}
+	return &httpx.Refusal{Status: r.status, Header: r.header, Body: r.body}
 }
 
 // warnIfProxied warns once when requests arrive from a private or loopback

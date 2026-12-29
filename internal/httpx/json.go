@@ -27,8 +27,8 @@ const bodyReadTimeout = 30 * time.Second
 // Decode reads a JSON body into v, rejecting unknown fields, trailing data
 // and NUL characters (PostgreSQL text cannot hold them and no field needs one).
 func Decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	// The server has no overall ReadTimeout (uploads and streams are long),
-	// so bound the read of small JSON bodies here: a client dripping one
+	// Bound the read of small JSON bodies here, from when it starts and
+	// whatever the server's own ReadTimeout is: a client dripping one
 	// byte at a time must not hold the handler open. Cleared afterwards, or
 	// the connection's background read would hit it and cancel the request.
 	rc := http.NewResponseController(w)

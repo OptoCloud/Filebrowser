@@ -415,7 +415,22 @@ func (s *Server) handleShareZip(w http.ResponseWriter, r *http.Request) {
 	if !s.countDownload(w, r, res, res.Share.Path) {
 		return
 	}
-	serveZip(w, r, s.files.FS, paths, res.Allow)
+	// While the zip is made: the link is not revoked or expired, its owner
+	// can still read what it shares, and that is still what is being sent.
+	valid := func() error {
+		now, err := s.shares.Refresh(r.Context(), res)
+		if err != nil {
+			return err
+		}
+		for _, p := range paths {
+			if !now.Allow(p) {
+				return files.ErrForbidden
+			}
+		}
+		res = now
+		return nil
+	}
+	s.serveZip(w, r, paths, func(real string) bool { return res.Allow(real) }, valid)
 }
 
 func (s *Server) handleShareThumb(w http.ResponseWriter, r *http.Request) {

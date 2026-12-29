@@ -25,6 +25,12 @@ func ErrorCode(w http.ResponseWriter, status int, code, msg string) {
 
 // FileError maps files/store errors to HTTP responses.
 func FileError(w http.ResponseWriter, r *http.Request, err error) {
+	// A request that was turned away when asked again (see Identity.Current)
+	// gets the answer that turned it away.
+	if ref, ok := errors.AsType[*Refusal](err); ok {
+		ref.Write(w)
+		return
+	}
 	switch {
 	case r.Context().Err() != nil && errors.Is(err, r.Context().Err()):
 		// The client went away; nothing went wrong on this side.

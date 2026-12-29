@@ -29,6 +29,8 @@ type Identity struct {
 	Session *store.Session
 	Token   *store.APIToken
 	Access  *files.Access
+	// Recheck, if set, runs again what let the request in (see Current).
+	Recheck func() (*Identity, error)
 }
 
 func WithIdentity(ctx context.Context, id *Identity) context.Context {

@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/netip"
 	"regexp"
+	"time"
 
 	"filebrowser/internal/audit"
 	"filebrowser/internal/auth"
@@ -13,11 +15,76 @@ import (
 	"filebrowser/internal/store"
 )
 
+// guard lets a request reach h only as who it may act as (see gate), and as
+// who that is once its body has arrived. Who a request acts as is looked up
+// when its headers come in, but a body takes as long as its sender likes: a
+// request held open across a logout, a disabled account, a revoked token or
+// a removed grant must not then act on what was true before.
+//
+//   - A body that is not an upload is read first, within bodyReadTimeout, and
+//     the request goes through the gate again before h sees any of it.
+//   - An upload is streamed to disk, so h asks again itself once the body is
+//     in and before anything is put in place (httpx.Identity.Current); and
+//     the body may not stand still for longer than bodyStallTimeout.
 func (s *Server) guard(spec routeSpec, h http.Handler) http.Handler {
+	next := h
+	if spec.level != Public {
+		// act is h as the identity the gate found, which h can ask for again.
+		act := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpx.IdentityFrom(r.Context()).Recheck = func() (*httpx.Identity, error) { return s.recheck(spec, r) }
+			h.ServeHTTP(w, r)
+		})
+		again := s.gate(spec, act)
+		next = s.gate(spec, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.ContentLength == 0:
+				// Nothing to wait for: the gate was passed just now.
+				act.ServeHTTP(w, r)
+			case spec.noBodyLimit:
+				r.Body = &stallReader{ReadCloser: r.Body, rc: http.NewResponseController(w), stall: s.bodyStall}
+				act.ServeHTTP(w, r)
+			default:
+				if readBody(w, r) {
+					again.ServeHTTP(w, r)
+				}
+			}
+		}))
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !spec.noBodyLimit {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// recheck sends r through the gate of spec again: it returns who r acts as
+// now, or the refusal that a new request like it would get.
+func (s *Server) recheck(spec routeSpec, r *http.Request) (*httpx.Identity, error) {
+	// Whether the client is still there is not part of the answer: an upload
+	// that has arrived in full is stored even if its sender has since gone.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recheckTimeout)
+	defer cancel()
+	var id *httpx.Identity
+	var answer refusalRecorder
+	s.gate(spec, http.HandlerFunc(func(_ http.ResponseWriter, now *http.Request) {
+		id = httpx.IdentityFrom(now.Context())
+		id.Recheck = func() (*httpx.Identity, error) { return s.recheck(spec, r) }
+	})).ServeHTTP(&answer, r.WithContext(ctx))
+	if id == nil {
+		return nil, answer.refusal()
+	}
+	return id, nil
+}
+
+// recheckTimeout bounds the lookups of one recheck.
+const recheckTimeout = 10 * time.Second
+
+// gate resolves who a request acts as, from its API token or its session,
+// and passes it to h with that identity if the route is open to it. It
+// answers the request itself otherwise.
+func (s *Server) gate(spec routeSpec, h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if spec.level == Public {
 			h.ServeHTTP(w, r)
 			return

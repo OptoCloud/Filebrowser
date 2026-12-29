@@ -84,6 +84,16 @@ func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string,
 	if size >= 0 && n != size {
 		return "", 0, io.ErrUnexpectedEOF
 	}
+	// The body took as long as its sender made it take. Who the request acts
+	// as, and whether that may write here, is asked again now that it is in:
+	// a request held open must not store a file for a session that has ended,
+	// a token that is revoked or a grant that is gone.
+	if id, err = id.Current(); err != nil {
+		return "", 0, err
+	}
+	if dir, err = u.files.FS.Authorize(id.Access, dir, files.PermWrite); err != nil {
+		return "", 0, err
+	}
 	final, err := u.moveIn(staged, dir, name)
 	if err != nil {
 		return "", 0, err
