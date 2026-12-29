@@ -163,8 +163,12 @@ type R2 struct {
 	MaxPendingBytes int64 `toml:"max_pending_bytes"`
 	// MaxPendingBytesPerUser bounds how much of that the uploads of one
 	// user, and those through that user's drop links, may hold together, so
-	// that no one of them can take the whole (0: half of it). An
-	// administrator's own uploads are not held to it.
+	// that no one of them can take the whole (0: half of it). The drop links
+	// of one user hold at most half of it between them. Only what an
+	// administrator uploads signed in is not held to it; an administrator's
+	// API tokens are, like any user. It is also the largest file that goes
+	// through the bucket: a larger one, or one that finds no room there, is
+	// sent to the server itself.
 	MaxPendingBytesPerUser int64 `toml:"max_pending_bytes_per_user"`
 	// VerifyMD5 checks each part pulled from the bucket against the MD5 the
 	// bucket reported for it. Turn it off for a store whose part ETags are

@@ -67,13 +67,12 @@ func (u *Uploads) dropPlan(res *shares.Resolved, meta tushandler.MetaData, size 
 	}
 	// What the uploader named goes around whatever is in its way below the
 	// link's folder, so that no answer depends on what is there (see reach).
-	if dir, err = u.reach(dir, depth(res.Root)); err != nil {
-		return "", "", lim, refuseDir(err)
-	}
-	// reach followed no link, so the path is already the real one.
-	real, err := u.files.FS.Authorize(res.Access, dir, files.PermWrite)
-	if err != nil || real != dir || !files.Within(dir, res.Root) {
+	// That is where the upload would go now: where it does go is decided anew
+	// when it is placed (see dropDest).
+	if dir, err = u.dropDest(res, dir); errors.Is(err, files.ErrForbidden) {
 		return "", "", lim, reject(http.StatusForbidden, "forbidden")
+	} else if err != nil {
+		return "", "", lim, refuseDir(err)
 	}
 	lim = u.shares.Limits(res.Share)
 	if lim.FileBytes > 0 && size > lim.FileBytes {

@@ -15,6 +15,7 @@ import (
 
 	"filebrowser/internal/auth"
 	"filebrowser/internal/files"
+	"filebrowser/internal/shares"
 )
 
 // Where an upload may go, checked before any of it is sent: a destination
@@ -30,6 +31,10 @@ const (
 	maxNameLen = 255
 	// maxVariants bounds the numbered variants tried for a folder's name.
 	maxVariants = 100
+	// placeTries is how often the way around what lies in an upload's way on
+	// a drop link is looked for again, when something took a folder's name
+	// between the looking and the use of it.
+	placeTries = 4
 )
 
 // reach checks the real path dir as the folder an upload goes to, and
@@ -82,6 +87,40 @@ func (u *Uploads) reach(dir string, around int) (string, error) {
 		cur = next
 	}
 	return strings.Join(parts, "/"), nil
+}
+
+// dropDest is the folder that an upload through the drop link of res goes to
+// now, stored being the folder it was planned or begun for, and checks that
+// the link still reaches it: the owner may write there, and it lies below the
+// link's folder.
+//
+// The way around what is in the way (see reach) is found when an upload is
+// planned, and again each time the folder is used after that: for whether
+// the uploader may continue the upload, and when it is placed. Were it
+// decided once, the folder on record would be the one that was free then, and
+// the uploader could fill it afterwards (with a file of its name) to learn
+// from the failure which one that was, and so what the link's folder held.
+// As it is, a folder whose name has since been taken by a file gives way to
+// the next like any other, and the upload is stored all the same.
+//
+// Its errors are files.ErrForbidden for a folder the link no longer reaches,
+// and those of reach.
+func (u *Uploads) dropDest(res *shares.Resolved, stored string) (string, error) {
+	for try := 1; ; try++ {
+		dir, err := u.reach(stored, depth(res.Root))
+		if err != nil {
+			return "", err
+		}
+		// reach followed no link, so the path is already the real one.
+		real, err := u.files.FS.Authorize(res.Access, dir, files.PermWrite)
+		if (unstorable(err) || err == nil && real != dir) && try < placeTries {
+			continue // something took a folder's name just now: around that too
+		}
+		if err != nil || real != dir || !files.Within(dir, res.Root) {
+			return "", files.ErrForbidden
+		}
+		return dir, nil
+	}
 }
 
 // folderIn looks for name in dir as a folder to go through, reporting

@@ -45,7 +45,7 @@ func (r *R2) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			r.pullOne(ctx, up)
+			r.pullOne(ctx, up, time.Now())
 		}
 		if len(ups) == 20 && ctx.Err() == nil {
 			continue
@@ -59,11 +59,12 @@ func (r *R2) Run(ctx context.Context) {
 	}
 }
 
-func (r *R2) pullOne(ctx context.Context, up *store.R2Upload) {
+// pullOne has the worker try to pull up once, at now.
+func (r *R2) pullOne(ctx context.Context, up *store.R2Upload, now time.Time) {
 	if ok, err := r.store.MoveR2Upload(ctx, up.ID, store.R2Uploaded, store.R2Pulling); err != nil || !ok {
 		return
 	}
-	final, err := r.pull(ctx, up)
+	final, err := r.pull(ctx, up, now)
 	bg := context.WithoutCancel(ctx)
 	var refused refusal
 	switch {
@@ -84,12 +85,14 @@ func (r *R2) pullOne(ctx context.Context, up *store.R2Upload) {
 		_, _ = r.store.MoveR2Upload(bg, up.ID, store.R2Pulling, store.R2Uploaded)
 	case errors.As(err, &refused):
 		r.fail(bg, up, store.R2Pulling, refused.Error())
-	case up.Attempts+1 >= r2MaxPullAttempts:
-		// Whatever is wrong has not passed, and each attempt fetches the
-		// whole object and keeps the worker from the uploads behind it.
-		slog.Error("r2 pull given up", "upload", up.ID, "attempts", up.Attempts+1, "err", err)
-		r.fail(bg, up, store.R2Pulling, r2NotFetched)
 	default:
+		if why, spent := pullSpent(up, err, now); spent {
+			// Whatever is wrong has not passed, and each attempt fetches the
+			// whole object and keeps the worker from the uploads behind it.
+			givenUp(up, err)
+			r.fail(bg, up, store.R2Pulling, why)
+			return
+		}
 		slog.Warn("r2 pull", "upload", up.ID, "attempt", up.Attempts+1, "err", err)
 		// The error is for the log. The upload's own record is shown to its
 		// uploader once it has ended, and says no more than they may know.
@@ -113,41 +116,101 @@ type refusal string
 
 func (e refusal) Error() string { return string(e) }
 
+// mismatch is the error of an object that is not what was completed: its
+// size, or the checksum of one of its parts.
+type mismatch string
+
+func (e mismatch) Error() string { return string(e) }
+
+// pullSpent reports whether a pull of up that failed with err at now was
+// the last, and what its uploader is then told. What a failure says decides
+// how long it is worth going on:
+//
+//   - a refusal says that the file will never be stored: that ends the
+//     upload at once (see pullOne);
+//   - an object that is not what was completed will hardly be another the
+//     next time: it is not fetched again once r2MismatchTries pulls of the
+//     upload have failed;
+//   - anything else is trouble around the upload, not with it (the bucket
+//     does not answer or turns the server away, the disk is full or cannot be
+//     written, the database is away), and passes when someone sees to it. The
+//     upload waits for that for r2PullPatience from its first failure, and is
+//     not given up before r2MinPullTries were made, however long ago that was.
+//
+// (A pull that does not fail but never returns is seen to before the next
+// one, see pull.)
+func pullSpent(up *store.R2Upload, err error, now time.Time) (why string, spent bool) {
+	tries := up.Attempts + 1
+	if _, ok := errors.AsType[mismatch](err); ok {
+		return r2NotVerified, tries >= r2MismatchTries
+	}
+	return r2NotFetched, tries >= r2MinPullTries && failing(up, now) >= r2PullPatience
+}
+
+// failing is for how long the pulls of up have failed at now.
+func failing(up *store.R2Upload, now time.Time) time.Duration {
+	if up.FailingSince == nil {
+		return 0
+	}
+	return now.Sub(*up.FailingSince)
+}
+
+// givenUp logs that the pulls of up are at an end. The file is lost with
+// them (its object is deleted), so the log says which it was.
+func givenUp(up *store.R2Upload, err error) {
+	slog.Error("r2 pull given up: the uploaded file is dropped", "upload", up.ID, "object", up.ObjectKey,
+		"name", up.Name, "dest", up.DestDir, "size", up.Size, "user", up.UserID, "attempts", up.Attempts+1,
+		"interrupted", up.Interrupted, "failing_since", up.FailingSince, "err", err)
+}
+
 // checkDestination repeats the authorization at pull time, after the request
-// that completed the multipart upload has ended.
-func (r *R2) checkDestination(ctx context.Context, up *store.R2Upload) (*store.Share, error) {
+// that completed the multipart upload has ended. It returns the folder the
+// upload is to be placed in, and the drop link if it came through one. For a
+// user's own upload that folder is the one it was begun for. Through a drop
+// link it is wherever the way around what is in the way leads now (see
+// Uploads.dropDest): a file that has taken the folder's name since must not
+// fail the upload, or its uploader could tell from that what the folder held.
+func (r *R2) checkDestination(ctx context.Context, up *store.R2Upload) (*store.Share, string, error) {
 	if id, ok := ownerShare(up.Owner); ok {
 		sh, err := r.store.ShareByID(ctx, id)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, err
+			return nil, "", err
 		}
 		if err != nil {
-			return nil, refusal("the link no longer exists")
+			return nil, "", refusal("the link no longer exists")
 		}
 		res, err := r.u.shares.ResolveStored(ctx, sh)
 		if err != nil && !errors.Is(err, shares.ErrInvalid) {
-			return nil, err
+			return nil, "", err
 		}
-		if err != nil || sh.OwnerID != up.UserID || sh.Kind != "upload" || !r.canWriteDestination(res.Access, res, up.DestDir) {
-			return nil, refusal("the destination is no longer shared")
+		if err != nil || sh.OwnerID != up.UserID || sh.Kind != "upload" {
+			return nil, "", refusal("the destination is no longer shared")
 		}
-		return sh, r.checkFolder(up)
+		dir, err := r.u.dropDest(res, up.DestDir)
+		switch {
+		case errors.Is(err, files.ErrForbidden):
+			return nil, "", refusal("the destination is no longer shared")
+		case errors.Is(err, files.ErrNotDir), errors.Is(err, files.ErrBadPath):
+			// (The link's own folder, or one above it: nothing leads around those.)
+			return nil, "", refusal(r2NotStored)
+		}
+		return sh, dir, err
 	}
 	owner, err := r.store.UserByID(ctx, up.UserID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, err
+		return nil, "", err
 	}
 	if err != nil || owner.Disabled {
-		return nil, refusal("the account is unavailable")
+		return nil, "", refusal("the account is unavailable")
 	}
 	access, err := files.AccessFor(ctx, r.store, owner)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if !r.canWriteDestination(access, nil, up.DestDir) {
-		return nil, refusal("the destination is no longer writable")
+	if !r.canWriteDestination(access, up.DestDir) {
+		return nil, "", refusal("the destination is no longer writable")
 	}
-	return nil, r.checkFolder(up)
+	return nil, up.DestDir, r.checkFolder(up)
 }
 
 // checkFolder refuses an upload whose destination can no longer be a folder
@@ -161,8 +224,8 @@ func (r *R2) checkFolder(up *store.R2Upload) error {
 	return err
 }
 
-// pull fetches the object of up into staging, checks it and places it.
-func (r *R2) pull(ctx context.Context, up *store.R2Upload) (string, error) {
+// pull fetches the object of up into staging, checks it and places it, at now.
+func (r *R2) pull(ctx context.Context, up *store.R2Upload, now time.Time) (string, error) {
 	root := r.u.files.FS.Root()
 	if saved, err := root.ReadFile(receipt(up)); err == nil {
 		final := string(saved)
@@ -180,15 +243,19 @@ func (r *R2) pull(ctx context.Context, up *store.R2Upload) (string, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	if up.Attempts >= r2MaxPullAttempts {
-		// Pulls that were interrupted count too (see RequeueInterruptedPulls).
+	if up.Interrupted >= r2MaxInterrupted && failing(up, now) >= r2PullPatience {
+		// None of its last pulls returned (see RequeueInterruptedPulls), for
+		// as long as any trouble is waited out: another is not begun, as it
+		// would not return either. Like every other end but a refusal, this
+		// one takes that long: a server that is stopped again and again need
+		// not have been stopped by the upload.
+		givenUp(up, errors.New("its pulls do not return"))
 		return "", refusal(r2NotFetched)
 	}
-	share, err := r.checkDestination(ctx, up)
+	share, _, err := r.checkDestination(ctx, up)
 	if err != nil {
 		return "", err
 	}
-	dir := up.DestDir
 	var parts []r2.Part
 	if err := json.Unmarshal(up.Parts, &parts); err != nil || len(parts) == 0 {
 		// Nothing to check the object against, now or on any later attempt.
@@ -218,7 +285,7 @@ func (r *R2) pull(ctx context.Context, up *store.R2Upload) (string, error) {
 	if length >= 0 && length != up.Size {
 		// Not the object that was completed: none of it is taken.
 		_, _ = body.Close(), f.Close()
-		return "", fmt.Errorf("the object is announced as %d bytes, want %d", length, up.Size)
+		return "", mismatch(fmt.Sprintf("the object is announced as %d bytes, want %d", length, up.Size))
 	}
 	err = r.copyChecked(f, body, up, parts)
 	_ = body.Close()
@@ -242,17 +309,33 @@ func (r *R2) pull(ctx context.Context, up *store.R2Upload) (string, error) {
 			}
 		}
 	}
-	// A large transfer can outlive the link or a permission change.
-	if _, err := r.checkDestination(ctx, up); err != nil {
-		return "", err
-	}
-	final, err := r.u.moveIn(staged, dir, up.Name)
-	if err != nil {
-		if unstorable(err) {
+	var final string
+	for try := 1; ; try++ {
+		// A large transfer can outlive the link or a permission change.
+		_, dir, err := r.checkDestination(ctx, up)
+		if err != nil {
+			return "", err
+		}
+		if dir != up.DestDir {
+			// Recorded before the file is there: a placement's receipt is
+			// held to the folder on record (see above).
+			if err := r.store.SetR2UploadDest(ctx, up.ID, dir); err != nil {
+				return "", err
+			}
+			up.DestDir = dir
+		}
+		if final, err = r.u.moveIn(staged, dir, up.Name); err == nil {
+			break
+		}
+		if !unstorable(err) {
+			return "", err
+		}
+		// Through a drop link, a file took a folder's name between the two
+		// steps: the way around it is found again.
+		if share == nil || try >= placeTries {
 			slog.Error("r2 place", "upload", up.ID, "err", err)
 			return "", refusal(r2NotStored)
 		}
-		return "", err
 	}
 	placed = true
 	if err := root.WriteFile(receipt(up), []byte(final), 0600); err != nil {
@@ -286,10 +369,10 @@ func (r *R2) copyChecked(w io.Writer, body io.Reader, up *store.R2Upload, parts 
 			return err
 		}
 		if n != p.Size {
-			return fmt.Errorf("part %d is %d bytes, want %d", p.Number, n, p.Size)
+			return mismatch(fmt.Sprintf("part %d is %d bytes, want %d", p.Number, n, p.Size))
 		}
 		if r.cfg.VerifyMD5 && !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), p.ETag) {
-			return fmt.Errorf("part %d does not match its checksum", p.Number)
+			return mismatch(fmt.Sprintf("part %d does not match its checksum", p.Number))
 		}
 	}
 	// Nothing may follow the last part.
@@ -298,7 +381,7 @@ func (r *R2) copyChecked(w io.Writer, body io.Reader, up *store.R2Upload, parts 
 		return err
 	}
 	if n != 0 || total != up.Size {
-		return fmt.Errorf("the object is not %d bytes", up.Size)
+		return mismatch(fmt.Sprintf("the object is not %d bytes", up.Size))
 	}
 	return nil
 }

@@ -164,6 +164,15 @@ curl -F file=@shot.png -H "Authorization: Bearer $TOKEN" "https://files.example.
 A request body is as large as the proxy in front allows (100 MB behind
 Cloudflare); larger files go through tus (`/api/uploads/`).
 
+If the final access check is temporarily unavailable, the server retries it
+before returning a 5xx. A nonempty file waiting for this check stays in
+staging and counts against quota until resumed, cancelled or expired. For
+PUT and multipart uploads, the `Upload-Location` response header gives the
+tus URL for that file. Resume with the same account and write access. A
+tus HEAD reports one byte outstanding so that resending the last byte runs
+the access check and finishes placement. This resumes only the file, without
+creating a share or continuing the rest of a multipart form.
+
 ## Webhooks
 
 Under Settings a user can register addresses the server calls when something

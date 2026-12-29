@@ -27,6 +27,13 @@ type R2Upload struct {
 	// and ProgressAt when that last grew.
 	ProgressBytes int64
 	ProgressAt    time.Time
+	// Exempt marks an upload that is held only to the room as a whole, not
+	// to its user's share of it: an administrator's own, made signed in.
+	Exempt bool
+	// FailingSince is when the pulls of the upload began to fail (nil: none
+	// has), and Interrupted how many in a row never returned.
+	FailingSince *time.Time
+	Interrupted  int
 }
 
 // States of an R2Upload. The first four hold quota and bucket space. Every
@@ -44,14 +51,14 @@ const (
 	R2Expired    = "expired"
 )
 
-const r2Cols = `id, owner, user_id, dest_dir, name, size, part_size, object_key, upload_id, state, parts, attempts, error, final_path, created_at, updated_at, progress_bytes, progress_at`
+const r2Cols = `id, owner, user_id, dest_dir, name, size, part_size, object_key, upload_id, state, parts, attempts, error, final_path, created_at, updated_at, progress_bytes, progress_at, exempt, failing_since, interrupted`
 
 // r2Pending are the states that hold quota and bucket space.
 const r2Pending = `('uploading', 'completing', 'uploaded', 'pulling')`
 
 func (s *Store) CreateR2Upload(ctx context.Context, u *R2Upload) error {
-	_, err := s.pool.Exec(ctx, `INSERT INTO r2_uploads (id, owner, user_id, dest_dir, name, size, part_size, object_key, upload_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, u.ID, u.Owner, u.UserID, u.DestDir, u.Name, u.Size, u.PartSize, u.ObjectKey, u.UploadID)
+	_, err := s.pool.Exec(ctx, `INSERT INTO r2_uploads (id, owner, user_id, dest_dir, name, size, part_size, object_key, upload_id, exempt)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, u.ID, u.Owner, u.UserID, u.DestDir, u.Name, u.Size, u.PartSize, u.ObjectKey, u.UploadID, u.Exempt)
 	return err
 }
 
@@ -99,18 +106,29 @@ func (s *Store) FinishR2Upload(ctx context.Context, id, from, state, finalPath, 
 		WHERE id = $1 AND state = $2`, id, from, state, finalPath, errText))
 }
 
-// RetryR2Upload puts a pull that failed back in line, counting the attempt.
+// RetryR2Upload puts a pull that failed back in line, counting the attempt
+// and noting, at the first, since when the upload's pulls have failed.
 func (s *Store) RetryR2Upload(ctx context.Context, id, errText string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE r2_uploads SET state = 'uploaded', attempts = attempts + 1, error = $2, updated_at = now()
+	_, err := s.pool.Exec(ctx, `UPDATE r2_uploads SET state = 'uploaded', attempts = attempts + 1, interrupted = 0,
+		failing_since = COALESCE(failing_since, now()), error = $2, updated_at = now()
 		WHERE id = $1 AND state = 'pulling'`, id, errText)
 	return err
 }
 
-// RequeueInterruptedPulls is called only between batches by the sole R2 worker.
+// RequeueInterruptedPulls puts the pulls that never returned back in line,
+// as attempts that failed. It is called only between batches by the sole R2
+// worker.
 func (s *Store) RequeueInterruptedPulls(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, `UPDATE r2_uploads SET state='uploaded', attempts=attempts+1, updated_at=now()
-        WHERE state='pulling'`)
+	_, err := s.pool.Exec(ctx, `UPDATE r2_uploads SET state = 'uploaded', attempts = attempts + 1, interrupted = interrupted + 1,
+		failing_since = COALESCE(failing_since, now()), updated_at = now()
+		WHERE state = 'pulling'`)
 	return err
+}
+
+// SetR2UploadDest records the folder that an upload which is being pulled is
+// placed in, where that is no longer the one it was begun for.
+func (s *Store) SetR2UploadDest(ctx context.Context, id, dir string) error {
+	return affected(s.pool.Exec(ctx, `UPDATE r2_uploads SET dest_dir = $2 WHERE id = $1 AND state = 'pulling'`, id, dir))
 }
 
 // R2UploadsIn lists the uploads in a state, oldest first. A pull that failed
@@ -135,13 +153,26 @@ func (s *Store) R2PendingBytes(ctx context.Context) (int64, error) {
 	return n, err
 }
 
-// R2PendingOf is what the pending uploads counted against one user's quota
-// may come to hold in the bucket, and how many of them are still being sent.
-// With linksOnly, only those that came through the user's drop links count.
-func (s *Store) R2PendingOf(ctx context.Context, userID int64, linksOnly bool) (bytes int64, sending int, err error) {
-	err = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(size), 0)::bigint, COUNT(*) FILTER (WHERE state = 'uploading')::int
-		FROM r2_uploads WHERE user_id = $1 AND state IN `+r2Pending+` AND (NOT $2 OR owner LIKE 's:%')`, userID, linksOnly).Scan(&bytes, &sending)
-	return bytes, sending, err
+// R2Held is what the pending uploads counted against one user's quota may
+// come to hold in the bucket.
+type R2Held struct {
+	// OwnBytes is the user's own (but for the exempt ones, see R2Upload), and
+	// LinkBytes what came through the user's drop links.
+	OwnBytes, LinkBytes int64
+	// Sending is how many of one owner's are still being sent.
+	Sending int
+}
+
+// R2PendingOf is what the pending uploads counted against the quota of the
+// user userID hold, and how many of those of owner (the user, or one drop
+// link of theirs) are still being sent.
+func (s *Store) R2PendingOf(ctx context.Context, userID int64, owner string) (h R2Held, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT
+			COALESCE(SUM(size) FILTER (WHERE owner NOT LIKE 's:%' AND NOT exempt), 0)::bigint,
+			COALESCE(SUM(size) FILTER (WHERE owner LIKE 's:%'), 0)::bigint,
+			COUNT(*) FILTER (WHERE owner = $2 AND NOT exempt AND state = 'uploading')::int
+		FROM r2_uploads WHERE user_id = $1 AND state IN `+r2Pending, userID, owner).Scan(&h.OwnBytes, &h.LinkBytes, &h.Sending)
+	return h, err
 }
 
 // DeleteR2UploadsBefore forgets ended uploads older than cutoff.

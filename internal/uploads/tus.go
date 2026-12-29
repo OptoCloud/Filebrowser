@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	tushandler "github.com/tus/tusd/v2/pkg/handler"
 
@@ -103,6 +104,37 @@ func (u *Uploads) userTarget(a *files.Access, meta tushandler.MetaData) (dir, na
 	return dir, name, nil
 }
 
+// Retry transient authorization failures within the request first, so a
+// short database outage needs no intervention from the uploader.
+var (
+	askWait     = time.Second
+	askPatience = 40 * time.Second
+)
+
+const askTimeout = 10 * time.Second
+
+// Retry until the check succeeds, gives a definite refusal or times out.
+func asked[T any](ask func() (T, error), answers func(error) bool) (T, error) {
+	start := time.Now()
+	for wait := askWait; ; wait *= 2 {
+		v, err := ask()
+		if err == nil || answers(err) || time.Since(start)+wait > askPatience {
+			return v, err
+		}
+		slog.Warn("upload authorization recheck failed, retrying", "err", err, "in", wait)
+		time.Sleep(wait)
+	}
+}
+
+func definiteRefusal(err error) bool {
+	no, ok := errors.AsType[*httpx.Refusal](err)
+	return ok && no.Status < http.StatusInternalServerError
+}
+
+func current(id *httpx.Identity) (*httpx.Identity, error) {
+	return asked(id.Current, definiteRefusal)
+}
+
 // reserve checks the quota and reserves the upload's bytes under a new upload
 // ID, so concurrent uploads cannot together exceed the quota.
 func (u *Uploads) reserve(ev tushandler.HookEvent, user *store.User) (string, error) {
@@ -139,16 +171,11 @@ func (u *Uploads) appFinish(ev tushandler.HookEvent) (tushandler.HTTPResponse, e
 	}
 	// The identity is from before the body was read, which took as long as
 	// its sender made it take: place as who the request acts as now.
-	id, err := id.Current()
+	id, err := current(id)
 	if err != nil {
-		no := refused(err)
-		if no.HTTPResponse.StatusCode < http.StatusInternalServerError {
-			// It cannot be finished any more: nothing of it is kept.
-			u.discard(ev.Context, ev.Upload)
-		}
-		return tushandler.HTTPResponse{}, no
+		return tushandler.HTTPResponse{}, refused(err)
 	}
-	final, err := u.place(ev, id.Access, "")
+	final, err := u.place(ev, id.Access, nil)
 	if err != nil {
 		return tushandler.HTTPResponse{}, err
 	}
@@ -206,11 +233,14 @@ func (u *Uploads) shareFinish(ev tushandler.HookEvent) (tushandler.HTTPResponse,
 	}
 	// The link was resolved before the body was read, which took as long as
 	// its sender made it take: it must still stand now (not revoked or
-	// expired, its owner still able to write there).
-	res, err := u.shares.Refresh(ev.Context, res)
+	// expired, its owner still able to write there). Whether the uploader is
+	// still there is not part of the answer.
+	res, err := asked(func() (*shares.Resolved, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ev.Context), askTimeout)
+		defer cancel()
+		return u.shares.Refresh(ctx, res)
+	}, func(err error) bool { return errors.Is(err, shares.ErrInvalid) })
 	if errors.Is(err, shares.ErrInvalid) {
-		// It cannot be finished any more: nothing of it is kept.
-		u.discard(ev.Context, ev.Upload)
 		return tushandler.HTTPResponse{}, reject(http.StatusNotFound, "share not found")
 	} else if err != nil {
 		slog.Error("resolve share again", "upload", ev.Upload.ID, "err", err)
@@ -220,11 +250,10 @@ func (u *Uploads) shareFinish(ev tushandler.HookEvent) (tushandler.HTTPResponse,
 	if lim := u.shares.Limits(res.Share); len(lim.Types) > 0 {
 		t, err := u.verify(ev.Upload)
 		if err != nil || !lim.Allows(t.Mime) {
-			// (finished discards what is refused.)
 			return tushandler.HTTPResponse{}, reject(http.StatusUnsupportedMediaType, "this link does not accept this kind of file")
 		}
 	}
-	final, err := u.place(ev, res.Access, res.Root)
+	final, err := u.place(ev, nil, res)
 	if err != nil {
 		return tushandler.HTTPResponse{}, err
 	}
@@ -258,23 +287,41 @@ func (u *Uploads) discard(ctx context.Context, info tushandler.FileInfo) {
 	}
 }
 
-// place moves a completed upload to its destination, re-checking permissions.
-// within (if not "") confines the destination for share uploads.
-func (u *Uploads) place(ev tushandler.HookEvent, a *files.Access, within string) (string, error) {
-	dir, name := fact(ev.Upload, storageDest, legacyDir), fact(ev.Upload, storageName, legacyName)
-	dir, err := u.files.FS.Authorize(a, dir, files.PermWrite)
-	if err != nil || (within != "" && !files.Within(dir, within)) {
-		return "", reject(http.StatusForbidden, "forbidden")
-	}
-	final, err := u.moveIn(binPath(ev.Upload), dir, name)
-	if err != nil {
+// place moves a completed upload to its destination, re-checking permissions:
+// a user's own, as a, into the folder it was created for. One through a drop
+// link (drop is the link, as it stands now) goes where the way around what
+// lies in its way leads now, which need not be that folder any more (see
+// dropDest), so that an upload is not refused for what the link's folder
+// holds, whenever that came to be there.
+func (u *Uploads) place(ev tushandler.HookEvent, a *files.Access, drop *shares.Resolved) (string, error) {
+	stored, name := fact(ev.Upload, storageDest, legacyDir), fact(ev.Upload, storageName, legacyName)
+	for try := 1; ; try++ {
+		var dir string
+		var err error
+		if drop != nil {
+			dir, err = u.dropDest(drop, stored)
+		} else {
+			dir, err = u.files.FS.Authorize(a, stored, files.PermWrite)
+		}
+		if err != nil && (drop == nil || errors.Is(err, files.ErrForbidden)) {
+			return "", reject(http.StatusForbidden, "forbidden")
+		}
+		var final string
+		if err == nil {
+			final, err = u.moveIn(binPath(ev.Upload), dir, name)
+		}
+		if err == nil {
+			_ = u.files.FS.Root().Remove(infoPath(ev.Upload.ID))
+			return final, nil
+		}
+		if drop != nil && unstorable(err) && try < placeTries {
+			continue // a file took a folder's name between the two steps: around it
+		}
 		// tusd sends the error text to the client, and file errors name the
 		// real path, which a drop-link uploader must not learn.
 		slog.Error("place upload", "upload", ev.Upload.ID, "err", err)
 		return "", reject(http.StatusConflict, "cannot store the file under this name")
 	}
-	_ = u.files.FS.Root().Remove(infoPath(ev.Upload.ID))
-	return final, nil
 }
 
 // fact reads a server-side upload fact. Uploads started before these moved
@@ -288,10 +335,12 @@ func fact(info tushandler.FileInfo, key, legacy string) string {
 
 // guard ensures that only the creator of an upload can resume or cancel it,
 // and only with access to where it goes: a token of the user's that may
-// write only to one folder cannot touch the user's uploads to another.
-func (u *Uploads) guard(next http.Handler, owner func(*http.Request) (string, *files.Access)) http.Handler {
+// write only to one folder cannot touch the user's uploads to another. owner
+// says who the request's uploads belong to, and whether it reaches the
+// folder that one of them was created for.
+func (u *Uploads) guard(next http.Handler, owner func(*http.Request) (string, func(dest string) bool)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		want, access := owner(r)
+		want, reaches := owner(r)
 		if want == "" {
 			httpx.Error(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -312,7 +361,7 @@ func (u *Uploads) guard(next http.Handler, owner func(*http.Request) (string, *f
 				httpx.Error(w, http.StatusNotFound, "not found")
 				return
 			}
-			if _, err := u.files.FS.Authorize(access, fact(info, storageDest, legacyDir), files.PermWrite); err != nil {
+			if !reaches(fact(info, storageDest, legacyDir)) {
 				httpx.Error(w, http.StatusNotFound, "not found")
 				return
 			}
@@ -321,16 +370,25 @@ func (u *Uploads) guard(next http.Handler, owner func(*http.Request) (string, *f
 	})
 }
 
-func (u *Uploads) appOwner(r *http.Request) (string, *files.Access) {
+func (u *Uploads) appOwner(r *http.Request) (string, func(string) bool) {
 	if id := httpx.IdentityFrom(r.Context()); id != nil {
-		return userOwner(id.User.ID), id.Access
+		return userOwner(id.User.ID), func(dest string) bool {
+			_, err := u.files.FS.Authorize(id.Access, dest, files.PermWrite)
+			return err == nil
+		}
 	}
 	return "", nil
 }
 
-func (u *Uploads) shareOwner(r *http.Request) (string, *files.Access) {
+// (On a drop link an upload is its uploaders' to continue wherever it would
+// be placed now: a folder whose name a file has taken since is no refusal,
+// which would tell them of the file. See dropDest.)
+func (u *Uploads) shareOwner(r *http.Request) (string, func(string) bool) {
 	if res, _ := r.Context().Value(shareCtxKey{}).(*shares.Resolved); res != nil {
-		return shareOwner(res.Share.ID), res.Access
+		return shareOwner(res.Share.ID), func(dest string) bool {
+			_, err := u.dropDest(res, dest)
+			return err == nil
+		}
 	}
 	return "", nil
 }

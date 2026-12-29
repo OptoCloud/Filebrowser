@@ -45,7 +45,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	resp["snapshots"] = len(s.snapshots()) > 0
 	if s.r2 != nil {
 		// Files from this size go through the upload bucket.
-		resp["r2_threshold"] = s.cfg.R2.Threshold
+		resp["r2_threshold"], resp["r2_max_bytes"] = s.cfg.R2.Threshold, s.r2.MaxBytes(id)
 	}
 	if id.User.QuotaBytes > 0 {
 		if used, err := s.files.Usage(r.Context(), id.User); err == nil {

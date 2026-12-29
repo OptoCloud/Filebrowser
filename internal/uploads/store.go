@@ -106,6 +106,14 @@ func (s rootStore) GetUpload(_ context.Context, id string) (tushandler.Upload, e
 		return nil, err
 	}
 	u.info.Offset = fi.Size()
+	// A full file still in staging has not been placed. tusd treats offset
+	// == size as success and skips the finish hook. Leave the last byte
+	// unacknowledged so a resume runs all checks and placement again, even
+	// after a restart. The complete data stays on disk meanwhile.
+	if u.info.Size > 0 && u.info.Offset == u.info.Size {
+		u.info.Offset--
+		u.replayLast = true
+	}
 	return u, nil
 }
 
@@ -114,9 +122,10 @@ func (s rootStore) AsTerminatableUpload(up tushandler.Upload) tushandler.Termina
 }
 
 type rootUpload struct {
-	root  *os.Root
-	info  tushandler.FileInfo
-	ended func(context.Context, tushandler.FileInfo)
+	replayLast bool
+	root       *os.Root
+	info       tushandler.FileInfo
+	ended      func(context.Context, tushandler.FileInfo)
 }
 
 // binPath is the staged data of info (relative to files_root).
@@ -137,9 +146,20 @@ func (u *rootUpload) writeInfo() error {
 func (u *rootUpload) GetInfo(context.Context) (tushandler.FileInfo, error) { return u.info, nil }
 
 func (u *rootUpload) WriteChunk(_ context.Context, _ int64, src io.Reader) (int64, error) {
-	f, err := u.root.OpenFile(u.binPath(), os.O_WRONLY|os.O_APPEND, 0o640)
+	flags := os.O_WRONLY | os.O_APPEND
+	if u.replayLast {
+		flags = os.O_WRONLY
+	}
+	f, err := u.root.OpenFile(u.binPath(), flags, 0o640)
 	if err != nil {
 		return 0, err
+	}
+	if u.replayLast {
+		if _, err := f.Seek(u.info.Offset, io.SeekStart); err != nil {
+			_ = f.Close()
+			return 0, err
+		}
+		src = io.LimitReader(src, 1)
 	}
 	n, err := io.Copy(f, src)
 	if cerr := f.Close(); err == nil {

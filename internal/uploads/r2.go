@@ -40,11 +40,12 @@ import (
 // that may be had for nothing or kept for ever, so:
 //   - what keeps an upload that is being sent alive is what the bucket has
 //     received of it (see sweep), never what its client asks of the server;
-//   - one user, or the drop links of one, can hold only a share of the room
-//     (see claimRoom);
+//   - one user can hold only a share of the room, and that user's drop
+//     links only a part of that share (see claimRoom); a file that the
+//     bucket has no room for is sent to the server itself instead;
 //   - the object is made in a state of its own (completing) that an upload
 //     enters only from being sent, and cannot be cancelled or expired in;
-//   - a pull is tried a bounded number of times before the upload fails.
+//   - a pull that fails is not tried for ever (see pullSpent).
 //
 // Every way an upload ends gives back what it held exactly once: by the
 // state it leaves being a condition of the step (see store.FinishR2Upload).
@@ -53,11 +54,28 @@ const (
 	r2PresignTTL = 15 * time.Minute
 	// r2MaxParts is the most parts S3 allows in an upload.
 	r2MaxParts = 10000
-	// r2MaxPullAttempts is how often a pull is tried before the upload
-	// fails. With the wait between attempts (30 seconds, doubling up to an
-	// hour, see store.R2UploadsIn) that rides out about three hours of
-	// trouble with the bucket, the disk or the database.
-	r2MaxPullAttempts = 10
+	// r2PullPatience is for how long the pulls of an upload may fail before
+	// it is given up: what a full disk, bucket credentials that were
+	// replaced or a database that is away take to be put right, a weekend
+	// included, and well within the week the bucket keeps an object (its
+	// lifecycle rule). It is time that is counted, not attempts: those come
+	// 30 seconds apart at first and an hour apart in the end (see
+	// store.R2UploadsIn), so a number of them says little of how long the
+	// trouble lasted. But no upload is given up on time alone, which also
+	// passes while the server is down: r2MinPullTries are made of each.
+	r2PullPatience = 72 * time.Hour
+	r2MinPullTries = 8
+	// r2MismatchTries is how many pulls of an upload may have failed when
+	// its object is found not to be what was completed (its size, or a
+	// part's checksum) for it to be fetched once more. Fetching it again
+	// will hardly give another answer, and each time it is the whole object.
+	r2MismatchTries = 3
+	// r2MaxInterrupted is how many pulls of one upload in a row must never
+	// have returned (the server stopped under them) for no further one to
+	// be begun once its patience is over: one that brings the server down
+	// each time must not do so for ever. Fewer than that, and the server may
+	// as well have been stopped for reasons of its own.
+	r2MaxInterrupted = 10
 	// r2StartGrace is how long an upload may hold its room with less than
 	// one part of it in the bucket, per r2GracePart of part size: a client
 	// that sends at all has a 64 MiB part there well within the hour.
@@ -72,9 +90,11 @@ const (
 	// bucket has not let it be settled for r2CompletingMax.
 	r2CompletingGrace = 5 * time.Minute
 	r2CompletingMax   = 6 * time.Hour
-	// r2MaxSending is how many uploads one user (or the drop links of one)
-	// may have being sent at once; a browser sends three.
-	r2MaxSending = 64
+	// r2MaxSending is how many uploads of their own one user may have being
+	// sent at once, and r2MaxSendingPerLink how many there may be through one
+	// drop link, whoever sends them; a browser sends three.
+	r2MaxSending        = 64
+	r2MaxSendingPerLink = 8
 )
 
 // What an uploader is told of an upload that ended badly. Never the error
@@ -96,11 +116,11 @@ type R2 struct {
 
 	// opening is the bytes of uploads being begun that are not yet recorded
 	// as pending, so that uploads begun together cannot all take the same
-	// room in the bucket; openingBy is the same for each user whose share of
-	// the room is limited (see claimRoom).
+	// room in the bucket; openingBy is the same for each of the limits that
+	// one user's uploads are held to (see claimRoom and r2Actor.budgets).
 	roomMu    sync.Mutex
 	opening   int64
-	openingBy map[int64]r2Claim
+	openingBy map[string]r2Claim
 
 	// App and Share are the handlers for the app origin (the caller's
 	// identity in the context) and the share origin (X-Share-Token).
@@ -109,7 +129,7 @@ type R2 struct {
 
 // EnableR2 routes large uploads through the bucket of client.
 func (u *Uploads) EnableR2(client *r2.Client, cfg config.R2) *R2 {
-	r := &R2{u: u, client: client, cfg: cfg, store: u.shares.Store, wake: make(chan struct{}, 1), openingBy: map[int64]r2Claim{}}
+	r := &R2{u: u, client: client, cfg: cfg, store: u.shares.Store, wake: make(chan struct{}, 1), openingBy: map[string]r2Claim{}}
 	r.App = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		id := httpx.IdentityFrom(req.Context())
 		if id == nil {
@@ -142,10 +162,11 @@ type r2Actor struct {
 }
 
 // Begin stores the resolved path. Never follow a replacement symlink to
-// another destination, even if the owner can write there too.
-func (r *R2) canWriteDestination(access *files.Access, share *shares.Resolved, dest string) bool {
+// another destination, even if the owner can write there too. (For an upload
+// through a drop link, see Uploads.dropDest.)
+func (r *R2) canWriteDestination(access *files.Access, dest string) bool {
 	dir, err := r.u.files.FS.Authorize(access, dest, files.PermWrite)
-	return err == nil && dir == dest && (share == nil || files.Within(dir, share.Root))
+	return err == nil && dir == dest
 }
 
 // release gives back the quota and, for a drop link, the allowance of up.
@@ -204,7 +225,7 @@ func (r *R2) clear(ctx context.Context, up *store.R2Upload) {
 // restoreReservations reserves the quota of the uploads in progress when
 // the server last stopped. (A pull that it stopped in the middle of is put
 // back in line by Run, as an attempt that failed: one that brings the server
-// down each time is given up like any other.)
+// down each time is given up in the end like any other, see pull.)
 func (r *R2) restoreReservations() {
 	pending, err := r.store.R2UploadsPending(context.Background())
 	if err != nil {

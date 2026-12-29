@@ -80,7 +80,10 @@ func (u *Uploads) Cleanup(maxAge time.Duration) {
 	dropCutoff := time.Now().Add(-min(maxAge, dropStale))
 	for _, e := range entries {
 		name := e.Name()
-		if strings.HasPrefix(name, "put-") { // a one-request upload that never finished
+		if strings.HasPrefix(name, "put-") && !strings.HasSuffix(name, ".info") { // a one-request upload that never finished
+			if _, err := root.Stat(infoPath(name)); err == nil {
+				continue // converted to a resumable upload, handled by its .info
+			}
 			if stale(files.UploadsDir + "/" + name) {
 				_ = root.Remove(files.UploadsDir + "/" + name)
 			}

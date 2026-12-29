@@ -190,4 +190,180 @@ describe('Uploader', () => {
     expect(a.status).toBe('done');
     expect(up.canRetry(a.id)).toBe(false);
   });
+
+  it('never sends again by itself what the server refused', async () => {
+    // What tus-js-client gives its callbacks: the response, if there was one.
+    const failed = (status?: number, body = '') =>
+      Object.assign(new Error('failed'), {
+        originalResponse: status ? { getStatus: () => status, getBody: () => body } : null,
+      });
+    const up = new Uploader('/api/uploads/');
+    const outcome = async (err: Error) => {
+      up.add(picked(1), '');
+      await flush();
+      const inst = mocks.instances[mocks.instances.length - 1];
+      const again = (inst.options.onShouldRetry as (e: Error) => boolean)(err);
+      inst.options.onError(err);
+      return { again, offered: up.canRetry(up.items[up.items.length - 1].id) };
+    };
+    // Refused when its last byte arrived (it could not be stored): the server
+    // has removed the upload, so "again" would be the whole file, and again
+    // the same answer.
+    const refused = 'ERR_FB_REJECTED: cannot store the file under this name\n';
+    expect(await outcome(failed(409, refused))).toEqual({ again: false, offered: false });
+    expect(await outcome(failed(403, 'ERR_FB_REJECTED: forbidden\n'))).toEqual({
+      again: false,
+      offered: false,
+    });
+    // The server could not tell (its database was away): not sent again
+    // unasked, but the user may ask.
+    expect(await outcome(failed(500, 'ERR_FB_REJECTED: internal error\n'))).toEqual({
+      again: false,
+      offered: true,
+    });
+    // The protocol's own conflicts, a proxy's errors and the network pass.
+    const offset = 'ERR_MISMATCHED_OFFSET: mismatched offset\n';
+    expect(await outcome(failed(409, offset))).toEqual({ again: true, offered: true });
+    expect(await outcome(failed(423, 'ERR_UPLOAD_LOCKED: locked\n'))).toEqual({
+      again: true,
+      offered: true,
+    });
+    expect(await outcome(failed(502, '<html>bad gateway</html>'))).toEqual({
+      again: true,
+      offered: true,
+    });
+    expect(await outcome(failed())).toEqual({ again: true, offered: true });
+    // Any other 4xx is a no.
+    expect(await outcome(failed(413, 'ERR_MAX_SIZE_EXCEEDED: too large\n'))).toEqual({
+      again: false,
+      offered: false,
+    });
+  });
+});
+
+describe('Uploader with an upload bucket', () => {
+  // What the server answers to the requests of r2upload.ts, by operation.
+  let asked: string[];
+  let answers: Record<string, { status: number; body: unknown }>;
+
+  beforeEach(() => {
+    asked = [];
+    answers = {};
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const op = url.replace(/^.*\//, '').replace(/\?.*$/, '');
+        asked.push(op);
+        const { status, body } = answers[op] ?? { status: 404, body: { error: 'not found' } };
+        return { ok: status < 300, status, json: async () => body };
+      })
+    );
+    return () => vi.unstubAllGlobals();
+  });
+
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await flush();
+  };
+
+  it('sends a file larger than the bucket takes to the server itself', async () => {
+    const up = new Uploader('/api/uploads/');
+    up.r2 = { base: '/api/r2/', threshold: 5, max: 20 };
+    up.add([{ file: file('small.bin', 4), relativePath: '' }], '');
+    up.add([{ file: file('huge.bin', 21), relativePath: '' }], '');
+    await settle();
+    // Neither was offered to the bucket.
+    expect(asked).toEqual([]);
+    expect(mocks.instances).toHaveLength(2);
+    expect(up.items.map((i) => i.status)).toEqual(['uploading', 'uploading']);
+    // One that fits is.
+    answers.begin = { status: 400, body: { error: 'invalid file name' } };
+    up.add([{ file: file('fits.bin', 20), relativePath: '' }], '');
+    await settle();
+    expect(asked).toEqual(['begin']);
+    expect(mocks.instances).toHaveLength(2);
+    // (A refusal of the file itself is one, on either way in.)
+    expect(up.items[2].status).toBe('error');
+    expect(up.items[2].error).toBe('invalid file name');
+    expect(up.canRetry(up.items[2].id)).toBe(false);
+  });
+
+  it('falls back to the server itself when the bucket turns a file away', async () => {
+    const up = new Uploader('/_upload/', { 'X-Share-Token': 't' });
+    // The page was not told the most the bucket takes (an older server).
+    up.r2 = { base: '/_r2/', threshold: 5 };
+    answers.begin = {
+      status: 413,
+      body: {
+        error: 'this file is larger than the upload buffer takes',
+        code: 'r2_too_large',
+        max_bytes: 20,
+      },
+    };
+    up.add([{ file: file('huge.bin', 30), relativePath: '' }], '');
+    await settle();
+    expect(asked).toEqual(['begin']);
+    expect(mocks.instances).toHaveLength(1);
+    expect(mocks.instances[0].started).toBe(true);
+    expect(up.items[0].status).toBe('uploading');
+    expect(up.running).toBe(1);
+    mocks.instances[0].options.onSuccess();
+    expect(up.items[0].status).toBe('done');
+    expect(up.running).toBe(0);
+    // It has learnt the size, and does not ask for the next such file.
+    expect(up.r2).toEqual({ base: '/_r2/', threshold: 5, max: 20 });
+    up.add([{ file: file('huge2.bin', 30), relativePath: '' }], '');
+    await settle();
+    expect(asked).toEqual(['begin']);
+    expect(mocks.instances).toHaveLength(2);
+
+    // No room in the bucket now: the same, for this file only.
+    answers.begin = {
+      status: 503,
+      body: { error: 'too many large uploads are in progress, try again later', code: 'r2_busy' },
+    };
+    up.add([{ file: file('now.bin', 10), relativePath: '' }], '');
+    await settle();
+    expect(asked).toEqual(['begin', 'begin']);
+    expect(mocks.instances).toHaveLength(3);
+    expect(up.items[2].status).toBe('uploading');
+    expect(up.r2).toEqual({ base: '/_r2/', threshold: 5, max: 20 });
+    // Cancelled like any upload to the server.
+    up.cancel(up.items[2].id);
+    expect(mocks.instances[2].aborted).toBe(true);
+    expect(up.running).toBe(1);
+  });
+
+  it('goes on to the server itself with a file that it began to send there', async () => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      get length() {
+        return stored.size;
+      },
+      key: (i: number) => [...stored.keys()][i] ?? null,
+      getItem: (k: string) => stored.get(k) ?? null,
+      setItem: (k: string, v: string) => void stored.set(k, v),
+      removeItem: (k: string) => void stored.delete(k),
+    });
+    const up = new Uploader('/api/uploads/');
+    up.r2 = { base: '/api/r2/', threshold: 5 };
+    answers.begin = { status: 503, body: { error: 'busy', code: 'r2_busy' } };
+    const f = file('big.bin', 10);
+    up.add([{ file: f, relativePath: '' }], 'docs');
+    await settle();
+    expect(asked).toEqual(['begin']);
+    expect(mocks.instances).toHaveLength(1);
+    // tus-js-client remembers the upload once the server has made it; then it failed.
+    const print = await mocks.instances[0].options.fingerprint(f, {});
+    stored.set(`tus::${print}::1`, '{}');
+    mocks.instances[0].options.onError(new Error('network'));
+    expect(up.canRetry(up.items[0].id)).toBe(true);
+    // Tried again, it is not begun anew in the bucket, which has room by now:
+    // the server holds what it has of it.
+    answers.begin = { status: 200, body: { id: 'x', part_size: 5, parts: 2 } };
+    up.retry(up.items[0].id);
+    await settle();
+    expect(asked).toEqual(['begin']);
+    expect(mocks.instances).toHaveLength(2);
+    expect(mocks.instances[1].started).toBe(true);
+  });
 });

@@ -109,9 +109,9 @@ func md5hex(b []byte) string { s := md5.Sum(b); return hex.EncodeToString(s[:]) 
 // FB_TEST_S3_ENDPOINT is set (see internal/r2), else the fake.
 func r2Harness(t *testing.T) (*harness, *fakeS3) {
 	var fake *fakeS3
-	// (One user may hold the whole buffer here, as the tests of its total need.)
+	// (One user may hold much of the buffer here, as the tests of its total need.)
 	r2cfg := config.R2{Region: "auto", Bucket: "bucket", AccessKeyID: "k", SecretAccessKey: "s",
-		Threshold: 1, PartSize: 5 << 20, MaxPendingBytes: 64 << 20, MaxPendingBytesPerUser: 64 << 20, VerifyMD5: true}
+		Threshold: 1, PartSize: 5 << 20, MaxPendingBytes: 64 << 20, MaxPendingBytesPerUser: 48 << 20, VerifyMD5: true}
 	if ep := os.Getenv("FB_TEST_S3_ENDPOINT"); ep != "" {
 		r2cfg.Endpoint, r2cfg.Bucket = ep, os.Getenv("FB_TEST_S3_BUCKET")
 		r2cfg.AccessKeyID, r2cfg.SecretAccessKey, r2cfg.Region = os.Getenv("FB_TEST_S3_KEY"), os.Getenv("FB_TEST_S3_SECRET"), os.Getenv("FB_TEST_S3_REGION")
@@ -222,7 +222,7 @@ func TestR2PendingLimitAndTokenScope(t *testing.T) {
 		expect(t, api.do("POST", "/api/r2/"+op, body), 404)
 	}
 	expect(t, c.do("POST", "/api/r2/abort", map[string]string{"id": id}), 200)
-	rec := api.do("POST", "/api/r2/begin", map[string]any{"dir": "rosa/inbox", "name": "ok.bin", "size": 64 << 20})
+	rec := api.do("POST", "/api/r2/begin", map[string]any{"dir": "rosa/inbox", "name": "ok.bin", "size": 48 << 20})
 	expect(t, rec, 200)
 	id = decode[map[string]any](t, rec)["id"].(string)
 	expect(t, api.do("POST", "/api/r2/abort", map[string]string{"id": id}), 200)
@@ -247,9 +247,15 @@ func TestR2Uploads(t *testing.T) {
 	if fake != nil && (len(fake.objects) != 0 || len(fake.uploads) != 0) {
 		t.Fatalf("left in the bucket: %d objects, %d uploads", len(fake.objects), len(fake.uploads))
 	}
+	// The page is told from which size files go through the bucket, and up
+	// to which: a larger one it sends to the server itself.
 	me := decode[map[string]any](t, c.do("GET", "/api/me", nil))
-	if me["r2_threshold"] != float64(1) {
-		t.Fatalf("me = %v", me["r2_threshold"])
+	if me["r2_threshold"] != float64(1) || me["r2_max_bytes"] != float64(48<<20) {
+		t.Fatalf("me = %v, %v", me["r2_threshold"], me["r2_max_bytes"])
+	}
+	boss := h.session(h.user("ada", "admin"), time.Minute)
+	if me := decode[map[string]any](t, boss.do("GET", "/api/me", nil)); me["r2_max_bytes"] != float64(64<<20) {
+		t.Fatalf("an administrator's me = %v", me["r2_max_bytes"])
 	}
 	// The same name again: the next free one.
 	if st, _ := r2Send(t, c, "/api/r2/", map[string]any{"dir": "rosa", "name": "video.bin"}, data[:100]); st["name"] != "video (1).bin" {
@@ -299,6 +305,16 @@ func TestR2Uploads(t *testing.T) {
 		"path": "rosa/inbox", "kind": "upload", "max_bytes": 6 << 20, "allowed_types": []string{"image"}, "ask_name": true}))
 	s := h.share()
 	s.headers["X-Share-Token"] = strings.TrimPrefix(created["url"].(string), shareOrigin+"/s/")
+	info := decode[map[string]any](t, s.do("GET", "/s/"+s.headers["X-Share-Token"]+"/api/info", nil))
+	if info["r2_threshold"] != float64(1) || info["r2_max_bytes"] != float64(24<<20) {
+		t.Fatalf("the link's page is told %v, %v", info["r2_threshold"], info["r2_max_bytes"])
+	}
+	// A file that the bucket does not take is turned away from the bucket
+	// only, in so many words; it then goes to the server itself.
+	rec = s.do("POST", "/_r2/begin", map[string]any{"name": "huge.png", "uploader": "Jo", "size": 30 << 20})
+	if large := decode[map[string]any](t, rec); rec.Code != http.StatusRequestEntityTooLarge || large["code"] != "r2_too_large" || large["max_bytes"] != float64(24<<20) {
+		t.Fatalf("more than the bucket takes through a link: %d %v", rec.Code, large)
+	}
 	png := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"), bytes.Repeat([]byte{0}, 2000)...)
 	if _, code := r2Send(t, s, "/_r2/", map[string]any{"name": "a.png"}, png); code != 400 {
 		t.Fatalf("drop without a name: %d", code)

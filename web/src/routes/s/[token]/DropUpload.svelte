@@ -23,9 +23,12 @@
   const uploader = new Uploader('/_upload/', { 'X-Share-Token': token });
   uploader.onFileDone(() => onuploaded());
   $effect(() => {
-    // With an upload bucket on the server, large files go through it.
+    // With an upload bucket on the server, large files go through it, up to
+    // the size it takes through a link.
     uploader.r2 =
-      info.r2_threshold !== undefined ? { base: '/_r2/', threshold: info.r2_threshold } : null;
+      info.r2_threshold !== undefined
+        ? { base: '/_r2/', threshold: info.r2_threshold, max: info.r2_max_bytes }
+        : null;
   });
   // Leaving the page stops its uploads; they could not be shown anywhere else.
   $effect(() => () => uploader.cancelAll());

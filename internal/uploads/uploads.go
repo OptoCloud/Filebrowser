@@ -103,14 +103,15 @@ func New(fsvc *files.Service, sh *shares.Service, al *audit.Logger, appOrigin, s
 	return u, nil
 }
 
-// finished runs finish for an upload whose last byte has arrived. tusd asks
-// once: an upload that could not be placed is never placed later, so it is
-// discarded with what it holds. Its staged data would otherwise stay on disk
-// with nothing counting it, for as long as cleanup takes to find it.
+// A transient failure keeps the staged data and its reservation until
+// resume, cancellation or cleanup. GetUpload makes the next PATCH run the
+// finish hook again. An empty POST has no bytes or resume URL to recover.
 func (u *Uploads) finished(ev tushandler.HookEvent, finish func(tushandler.HookEvent) (tushandler.HTTPResponse, error)) (tushandler.HTTPResponse, error) {
 	resp, err := finish(ev)
 	if err != nil {
-		u.discard(ev.Context, ev.Upload)
+		if e, ok := errors.AsType[tushandler.Error](err); !ok || e.HTTPResponse.StatusCode < 500 || ev.Upload.Size == 0 {
+			u.discard(ev.Context, ev.Upload)
+		}
 		return resp, err
 	}
 	// Placed: the file itself now counts against the quota.

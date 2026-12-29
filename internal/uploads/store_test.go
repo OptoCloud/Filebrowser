@@ -44,7 +44,7 @@ func TestRootStoreLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, _ := got.GetInfo(ctx)
-	if info.Offset != 10 || info.Storage[storageDir] != stage {
+	if info.Offset != 9 || info.Storage[storageDir] != stage {
 		t.Fatalf("info = %+v", info)
 	}
 	data, _ := os.ReadFile(filepath.Join(dir, filepath.FromSlash(binPath(info))))

@@ -254,14 +254,39 @@ begun, so that room is not to be had for nothing:
 
 - The uploads of one user, together with those through that user's drop
   links, hold at most `max_pending_bytes_per_user` (half of
-  `max_pending_bytes` if unset), and a file larger than that cannot go through
-  the bucket for them. An administrator's own uploads are held only to
-  `max_pending_bytes`.
+  `max_pending_bytes` if unset; a configuration from before the key existed
+  gets that half). The drop links of one user hold at most half of that share
+  between them, and at most 8 uploads are being sent through one link at a
+  time (64 of a user's own): whoever holds a link is a stranger, and cannot
+  take the bucket from the link's owner. Only what an administrator uploads
+  signed in is held to `max_pending_bytes` alone. An administrator's API
+  tokens are held to the share like any user.
+- The bucket is a way around the tunnel, not the only way in. A file that is
+  larger than the bucket takes from its sender (the share above; half of it
+  through a drop link), or that finds no room there at the moment, is not
+  refused: the web interface sends it to the server itself, in requests of
+  50 MB as it would without a bucket. (`begin` answers such a file with 413
+  and the code `r2_too_large`, or 503 and `r2_busy`; a client of the API can
+  do the same.) Where `uploads.max_size` is larger than the share and files
+  of that size should not pass the tunnel, raise
+  `max_pending_bytes_per_user`.
 - An upload of which the bucket has not received one whole part within an hour
   (per 64 MiB of `part_size`) is dropped. After that it may stand still for a
   day (two hours on a drop link) since the bucket last received more of it.
-- Fetching a file from the bucket is tried ten times over about three hours.
-  Then the upload fails, its object is deleted and its room given back.
+- A file that cannot be fetched from the bucket, or not stored once it is
+  fetched, is tried again: after 30 seconds, then at growing intervals up to
+  an hour, for as long as the trouble may pass (a full disk, bucket
+  credentials that were replaced, a database that is away). After at least
+  three days and eight attempts, another failure ends the upload. The server
+  deletes its object, releases the space and logs the file name
+  (`r2 pull given up`). So a
+  full disk or unusable bucket credentials lose the uploads that wait for
+  them only if they last longer than that. An object that is not what was
+  uploaded (its size or a part's checksum differs) is given up after three
+  attempts, and an upload that can never be stored (its link was revoked, its
+  owner may no longer write there) at once. At an upgrade, the fetches that
+  are waiting start afresh: attempts counted by an earlier version are not
+  held against them.
 
 Any S3-compatible store works the same way (set `region` if it needs one).
 

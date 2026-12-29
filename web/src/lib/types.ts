@@ -38,6 +38,8 @@ export interface Me {
   must_change_password?: boolean;
   /** Set when the server has an upload bucket: files from this size go through it. */
   r2_threshold?: number;
+  /** With r2_threshold: the largest file the bucket takes; a larger one goes to the server itself. */
+  r2_max_bytes?: number;
   user: User;
   grants: Grant[] | null;
   can_write: boolean;
@@ -313,4 +315,6 @@ export interface ShareInfo {
   ask_name?: boolean;
   /** Set when the server has an upload bucket: files from this size go through it. */
   r2_threshold?: number;
+  /** With r2_threshold: the largest file the bucket takes; a larger one goes to the server itself. */
+  r2_max_bytes?: number;
 }

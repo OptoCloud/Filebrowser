@@ -1,5 +1,5 @@
 import * as tus from 'tus-js-client';
-import { R2Error, uploadViaR2 } from './r2upload.js';
+import { R2Error, notForBucket, uploadViaR2 } from './r2upload.js';
 
 export interface PickedFile {
   file: File;
@@ -79,6 +79,56 @@ function tusStatus(err: Error): number {
   );
 }
 
+/**
+ * Whether the answer is the server's own refusal of the upload (see tusError),
+ * not the tus protocol's: it has decided, and says the same when asked again.
+ */
+function rejected(err: Error): boolean {
+  const res = (err as Error & { originalResponse?: tus.HttpResponse | null }).originalResponse;
+  return !!res && (res.getBody() || '').startsWith('ERR_FB_REJECTED');
+}
+
+/**
+ * Whether tus-js-client sends a failed request again by itself. What the
+ * server refused, it does not: an upload that was refused when its last byte
+ * arrived is gone from the server by then, so that sending "again" would
+ * send the whole file again, several times over, only to be refused each
+ * time. Everything else is as the library has it: no answer, a 5xx, and the
+ * protocol's own 409 (the offset has moved on) and 423 (the upload is busy)
+ * pass by being asked again.
+ */
+function sendAgain(err: Error): boolean {
+  if (rejected(err)) return false;
+  const status = tusStatus(err);
+  const refused = status >= 400 && status < 500 && status !== 409 && status !== 423;
+  return !refused && (typeof navigator === 'undefined' || navigator.onLine !== false);
+}
+
+/**
+ * Whether an upload to the server itself was begun under fingerprint and is
+ * still remembered (tus-js-client keeps them as "tus::<fingerprint>::<n>").
+ */
+function begun(fingerprint: string): boolean {
+  try {
+    const prefix = `tus::${fingerprint}::`;
+    for (let i = 0; i < localStorage.length; i++)
+      if (localStorage.key(i)?.startsWith(prefix)) return true;
+  } catch {
+    /* storage unavailable: nothing is remembered */
+  }
+  return false;
+}
+
+/** Whether the user is offered to try a failed tus upload again. */
+function mayRetry(err: Error): boolean {
+  // An answer that says no (too large, wrong kind, forbidden, cannot be
+  // stored under this name) will say so again. A failure of the server's may
+  // pass, even where trying again means sending the file once more.
+  const status = tusStatus(err);
+  if (!status || status >= 500 || status === 429) return true;
+  return (status === 409 || status === 423) && !rejected(err);
+}
+
 /** Whether an item is still on its way: waiting, being sent, or being fetched by the server. */
 export function isActive(item: UploadItem): boolean {
   return item.status === 'queued' || item.status === 'uploading' || item.status === 'finishing';
@@ -103,9 +153,10 @@ export class Uploader {
   extra: Record<string, string> = {};
   /**
    * Set when the server has an upload bucket: files of at least `threshold`
-   * bytes go through it (see r2upload.ts) instead of tus.
+   * bytes go through it (see r2upload.ts) instead of tus, unless they are
+   * larger than `max`, the most the bucket takes from this sender in one file.
    */
-  r2: { base: string; threshold: number } | null = null;
+  r2: { base: string; threshold: number; max?: number } | null = null;
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   private aborters = new Map<number, AbortController>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
@@ -170,31 +221,55 @@ export class Uploader {
       this.pump();
     };
     this.finishers.set(item.id, finish);
-    if (this.r2 && file.size > 0 && file.size >= this.r2.threshold) {
-      void this.startR2(item, file, dir, this.r2.base, () => finished, finish);
+    const r2 = this.r2;
+    if (
+      r2 &&
+      file.size > 0 &&
+      file.size >= r2.threshold &&
+      (r2.max === undefined || file.size <= r2.max)
+    ) {
+      void this.startR2(item, file, dir, r2.base, () => finished, finish);
       return;
     }
+    this.startTus(item, file, dir, () => finished, finish);
+  }
+
+  /**
+   * What tells a tus upload from every other, to take it up again. The
+   * default fingerprint ignores the destination, so identical files in
+   * different folders (or shares) would resume each other's uploads. It is
+   * stored in localStorage until the upload succeeds, so the share token goes
+   * in hashed.
+   */
+  private async fingerprint(item: UploadItem, file: File, dir: string): Promise<string> {
+    return [
+      FINGERPRINT,
+      this.endpoint,
+      await digest(this.headers['X-Share-Token'] ?? ''),
+      dir,
+      this.extra.uploader ?? '',
+      item.relativePath,
+      file.size,
+      file.lastModified,
+    ].join('|');
+  }
+
+  /** Sends a file to the server itself, in chunks that fit through what is in front of it. */
+  private startTus(
+    item: UploadItem,
+    file: File,
+    dir: string,
+    isFinished: () => boolean,
+    finish: () => void
+  ) {
     const upload = new tus.Upload(file, {
       endpoint: this.endpoint,
       chunkSize: CHUNK,
       retryDelays: [0, 2000, 5000, 10000],
       headers: this.headers,
+      onShouldRetry: sendAgain,
       removeFingerprintOnSuccess: true,
-      // The default fingerprint ignores the destination, so identical files in
-      // different folders (or shares) would resume each other's uploads.
-      // It is stored in localStorage until the upload succeeds, so the
-      // share token goes in hashed.
-      fingerprint: async (f) =>
-        [
-          FINGERPRINT,
-          this.endpoint,
-          await digest(this.headers['X-Share-Token'] ?? ''),
-          dir,
-          this.extra.uploader ?? '',
-          item.relativePath,
-          f.size,
-          f.lastModified,
-        ].join('|'),
+      fingerprint: () => this.fingerprint(item, file, dir),
       metadata: {
         filename: file.name,
         dir,
@@ -211,20 +286,17 @@ export class Uploader {
       },
       // Late or duplicate callbacks (after cancel, or after the other outcome) are ignored.
       onSuccess: () => {
-        if (finished) return;
+        if (isFinished()) return;
         item.status = 'done';
         item.sent = item.size;
         finish();
         for (const fn of this.doneListeners) fn(item);
       },
       onError: (err) => {
-        if (finished) return;
+        if (isFinished()) return;
         item.status = 'error';
         item.error = tusError(err);
-        // An answer that says no (too large, wrong kind, forbidden) will say so again.
-        const status = tusStatus(err);
-        if (!status || status >= 500 || status === 409 || status === 423 || status === 429)
-          this.retryable.set(item.id, { file, dir });
+        if (mayRetry(err)) this.retryable.set(item.id, { file, dir });
         finish();
       },
     });
@@ -254,6 +326,14 @@ export class Uploader {
     const ctrl = new AbortController();
     this.aborters.set(item.id, ctrl);
     try {
+      // A file that is already on its way to the server itself (the bucket
+      // had no room for it when it was begun) goes on that way: the server
+      // keeps what it has of it, and counts it against the quota, until it is
+      // finished there.
+      if (begun(await this.fingerprint(item, file, dir))) {
+        if (!isFinished()) this.startTus(item, file, dir, isFinished, finish);
+        return;
+      }
       const name = await uploadViaR2({
         base,
         headers: this.headers,
@@ -278,6 +358,9 @@ export class Uploader {
         onFinishing: () => {
           if (!isFinished()) item.status = 'finishing';
         },
+        onSending: () => {
+          if (!isFinished()) item.status = 'uploading';
+        },
       });
       if (isFinished()) return;
       item.status = 'done';
@@ -287,6 +370,16 @@ export class Uploader {
       for (const fn of this.doneListeners) fn(item);
     } catch (e) {
       if (isFinished()) return; // cancelled
+      if (notForBucket(e)) {
+        // The bucket does not take this file, or not now. That is no refusal
+        // of the file: it goes to the server itself, as it would without a
+        // bucket. (What the bucket never takes is not offered to it again.)
+        if (e.code === 'r2_too_large' && typeof e.max_bytes === 'number' && this.r2?.base === base)
+          this.r2 = { ...this.r2, max: e.max_bytes };
+        item.sent = 0;
+        this.startTus(item, file, dir, isFinished, finish);
+        return;
+      }
       item.status = 'error';
       item.error = e instanceof Error ? e.message : String(e);
       // An answer that says no will say so again; anything else may pass.

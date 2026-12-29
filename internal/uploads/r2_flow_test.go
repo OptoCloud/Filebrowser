@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"filebrowser/internal/config"
 	"filebrowser/internal/files"
+	"filebrowser/internal/httpx"
 	"filebrowser/internal/store"
 )
 
@@ -36,22 +39,24 @@ func (e *r2Env) staging() []string {
 	return names
 }
 
-// A pull that keeps failing is tried a bounded number of times, with a wait
-// in between, and then the upload fails: its object leaves the bucket and
-// what it held is given back.
+// A pull that keeps failing is tried again, with a wait in between, for as
+// long as the trouble around it may pass: that is a matter of time, however
+// many attempts it takes. Only then does the upload fail: its object leaves
+// the bucket and what it held is given back.
 func TestR2PullGivesUp(t *testing.T) {
 	e := newR2Env(t, nil)
 	data := r2Data(r2TestPart + 4321)
 	a := e.user("rosa", "user", int64(len(data))+10)
-	id := e.begin(a, map[string]any{"dir": "rosa", "name": "video.bin"}, len(data))
-	e.send(a, id, data)
-	if code, out := e.call(a, "POST", "complete", map[string]any{"id": id}); code != 200 {
-		t.Fatalf("complete: %d %v", code, out)
-	}
+	id := e.completed(a, map[string]any{"dir": "rosa", "name": "video.bin"}, data)
 	e.bucket.failGet = true
-	for i := 1; i < r2MaxPullAttempts; i++ {
-		if up := e.pull(id); up.State != store.R2Uploaded || up.Attempts != i {
-			t.Fatalf("after attempt %d: %s, %d attempts", i, up.State, up.Attempts)
+	start := time.Now()
+	// Far more attempts than the ten that once were all an upload had, over
+	// most of three days: a disk that was full since Friday evening.
+	const tries = 30
+	for i := 1; i <= tries; i++ {
+		up := e.pullAt(id, start.Add(r2PullPatience-time.Hour))
+		if up.State != store.R2Uploaded || up.Attempts != i || up.FailingSince == nil {
+			t.Fatalf("after attempt %d: %s, %d attempts, failing since %v", i, up.State, up.Attempts, up.FailingSince)
 		}
 		// It waits before it is in line again.
 		if rows, err := e.db.R2UploadsIn(context.Background(), store.R2Uploaded, 20); err != nil || len(rows) != 0 {
@@ -61,11 +66,14 @@ func TestR2PullGivesUp(t *testing.T) {
 			t.Fatal("the quota was given back while the upload is still pending")
 		}
 	}
-	up := e.pull(id)
+	if _, objs := e.bucket.left(); objs != 1 {
+		t.Fatal("the object of an upload that is still to be pulled is gone")
+	}
+	up := e.pullAt(id, start.Add(r2PullPatience+time.Hour))
 	if up.State != store.R2Failed || up.Error != r2NotFetched {
 		t.Fatalf("after the last attempt: %s %q", up.State, up.Error)
 	}
-	if e.bucket.gets != r2MaxPullAttempts {
+	if e.bucket.gets != tries+1 {
 		t.Fatalf("the object was fetched %d times", e.bucket.gets)
 	}
 	if ups, objs := e.bucket.left(); ups != 0 || objs != 0 {
@@ -81,21 +89,87 @@ func TestR2PullGivesUp(t *testing.T) {
 	if code, st := e.call(a, "GET", "status?id="+id, nil); code != 200 || st["state"] != "failed" || st["error"] != r2NotFetched {
 		t.Fatalf("status: %d %v", code, st)
 	}
-	// Pulls that were interrupted count as attempts too.
-	id = e.begin(a, map[string]any{"dir": "rosa", "name": "again.bin"}, len(data))
-	e.send(a, id, data)
-	e.call(a, "POST", "complete", map[string]any{"id": id})
-	e.bucket.failGet = false
-	for range r2MaxPullAttempts {
-		if ok, err := e.db.MoveR2Upload(context.Background(), id, store.R2Uploaded, store.R2Pulling); err != nil || !ok {
-			t.Fatalf("setup: %v", err)
-		}
-		if err := e.db.RequeueInterruptedPulls(context.Background()); err != nil {
-			t.Fatal(err)
+
+	// Time alone ends nothing: it also passes while the server is down. An
+	// upload whose pull failed once, a month ago, is still tried, and stored
+	// when what was wrong has passed.
+	id = e.completed(a, map[string]any{"dir": "rosa", "name": "later.bin"}, data)
+	e.pull(id)
+	month := start.Add(30 * 24 * time.Hour)
+	for i := 2; i < r2MinPullTries; i++ {
+		if up := e.pullAt(id, month); up.State != store.R2Uploaded || up.Attempts != i {
+			t.Fatalf("attempt %d, long after the first: %s, %d attempts", i, up.State, up.Attempts)
 		}
 	}
-	if up := e.pull(id); up.State != store.R2Failed {
-		t.Fatalf("an upload whose pull never returns is %s", up.State)
+	e.bucket.failGet = false
+	if up := e.pullAt(id, month); up.State != store.R2Done {
+		t.Fatalf("a pull that works again: %s %q", up.State, up.Error)
+	}
+	if got, _ := os.ReadFile(filepath.Join(e.root, "rosa", "later.bin")); !bytes.Equal(got, data) {
+		t.Fatal("the stored file is not what was sent")
+	}
+
+	// An object that is not what was completed is another matter: fetching
+	// it again gives the same, so that is not done for days.
+	b := e.user("sam", "user", 0)
+	id = e.completed(b, map[string]any{"dir": "sam", "name": "changed.bin"}, data)
+	key := e.row(id).ObjectKey
+	e.bucket.mu.Lock()
+	changed := bytes.Clone(e.bucket.objects[key])
+	changed[len(changed)-1] ^= 1
+	e.bucket.objects[key] = changed
+	e.bucket.mu.Unlock()
+	gets := e.bucket.gets
+	for i := 1; i < r2MismatchTries; i++ {
+		if up := e.pull(id); up.State != store.R2Uploaded {
+			t.Fatalf("attempt %d at another object: %s", i, up.State)
+		}
+	}
+	if up := e.pull(id); up.State != store.R2Failed || up.Error != r2NotVerified {
+		t.Fatalf("an object that is not what was completed: %s %q", up.State, up.Error)
+	}
+	if n := e.bucket.gets - gets; n != r2MismatchTries {
+		t.Fatalf("another object was fetched %d times", n)
+	}
+	if _, err := os.Stat(filepath.Join(e.root, "sam", "changed.bin")); err == nil {
+		t.Fatal("an object that is not what was completed was stored")
+	}
+
+	// A pull that never returned (the server stopped under it) is an attempt
+	// that failed, and no more than that: a server that is stopped often has
+	// not been stopped by the upload.
+	id = e.completed(b, map[string]any{"dir": "sam", "name": "stopped.bin"}, data)
+	e.interrupt(id, 2*r2MaxInterrupted)
+	if up := e.row(id); up.Interrupted != 2*r2MaxInterrupted || up.Attempts != 2*r2MaxInterrupted || up.FailingSince == nil {
+		t.Fatalf("after pulls that never returned: %d interrupted, %d attempts, failing since %v", up.Interrupted, up.Attempts, up.FailingSince)
+	}
+	if up := e.pull(id); up.State != store.R2Done {
+		t.Fatalf("an upload whose pulls were interrupted: %s %q", up.State, up.Error)
+	}
+	// One whose pulls have not returned for days is not pulled again: it may
+	// be what stops the server.
+	id = e.completed(b, map[string]any{"dir": "sam", "name": "never.bin"}, data)
+	e.interrupt(id, r2MaxInterrupted)
+	gets = e.bucket.gets
+	if up := e.pullAt(id, time.Now().Add(r2PullPatience+time.Hour)); up.State != store.R2Failed || up.Error != r2NotFetched {
+		t.Fatalf("an upload whose pulls never return: %s %q", up.State, up.Error)
+	}
+	if e.bucket.gets != gets {
+		t.Fatal("another pull was begun of an upload whose pulls never return")
+	}
+	// But a pull that did return, with whatever error, shows that they can.
+	id = e.completed(b, map[string]any{"dir": "sam", "name": "mixed.bin"}, data)
+	e.interrupt(id, r2MaxInterrupted)
+	e.bucket.failGet = true
+	if up := e.pull(id); up.State != store.R2Uploaded || up.Interrupted != 0 {
+		t.Fatalf("after a pull that returned: %s, %d interrupted", up.State, up.Interrupted)
+	}
+	e.bucket.failGet = false
+	if up := e.pullAt(id, time.Now().Add(r2PullPatience+time.Hour)); up.State != store.R2Done {
+		t.Fatalf("an upload whose pulls return again: %s %q", up.State, up.Error)
+	}
+	if ups, objs := e.bucket.left(); ups != 0 || objs != 0 {
+		t.Fatalf("left in the bucket: %d uploads, %d objects", ups, objs)
 	}
 }
 
@@ -389,53 +463,218 @@ func TestR2CompleteOrAbort(t *testing.T) {
 	}
 }
 
-// One user, or the drop links of one, cannot take the whole room.
+// One user, or the drop links of one, cannot take the whole room. What the
+// bucket has no room for is turned away in a way that says so: the file can
+// still go to the server itself.
 func TestR2RoomPerUser(t *testing.T) {
-	e := newR2Env(t, nil) // 64 MiB in all, so 32 MiB for one user
+	e := newR2Env(t, nil) // 64 MiB in all: 32 MiB for one user, 16 MiB of that for the user's drop links
 	rosa, sam, admin := e.user("rosa", "user", 0), e.user("sam", "user", 0), e.user("ada", "admin", 0)
-	begin := func(a *r2Actor, name string, size int) (int, string) {
-		code, out := e.call(a, "POST", "begin", map[string]any{"dir": a.user.Username, "name": name, "size": size})
+	begin := func(a *r2Actor, name string, size int) (int, any, string) {
+		in := map[string]any{"name": name, "size": size}
+		if a.share == nil {
+			in["dir"] = a.user.Username
+		}
+		code, out := e.call(a, "POST", "begin", in)
 		id, _ := out["id"].(string)
-		return code, id
+		return code, out["code"], id
 	}
-	if code, _ := begin(rosa, "huge.bin", 40<<20); code != 413 {
-		t.Fatalf("more than one user's share at once: %d", code)
+	// Larger than the bucket ever takes from her: waiting will not help, and
+	// the answer says how much it does take.
+	if code, out := e.call(rosa, "POST", "begin", map[string]any{"dir": "rosa", "name": "huge.bin", "size": 40 << 20}); code != 413 ||
+		out["code"] != r2TooLarge || out["max_bytes"] != float64(32<<20) {
+		t.Fatalf("more than one user's share at once: %d %v", code, out)
 	}
-	code, first := begin(rosa, "a.bin", 20<<20)
+	code, _, first := begin(rosa, "a.bin", 20<<20)
 	if code != 200 {
 		t.Fatalf("first upload: %d", code)
 	}
-	if code, _ := begin(rosa, "b.bin", 20<<20); code != 503 {
-		t.Fatalf("past one user's share: %d", code)
+	if code, why, _ := begin(rosa, "b.bin", 20<<20); code != 503 || why != r2Busy {
+		t.Fatalf("past one user's share: %d %v", code, why)
 	}
-	// What comes through her drop link counts with her own.
+	// What comes through her drop link counts with her own, and the link is
+	// held to its part of her share.
 	link := e.drop(rosa, "rosa/inbox")
-	if code, _ := e.call(link, "POST", "begin", map[string]any{"name": "c.bin", "size": 20 << 20}); code != 503 {
-		t.Fatalf("past one user's share through a drop link: %d", code)
+	if code, why, _ := begin(link, "c.bin", 20<<20); code != 413 || why != r2TooLarge {
+		t.Fatalf("more than the links' part at once: %d %v", code, why)
+	}
+	if code, why, _ := begin(link, "c.bin", 14<<20); code != 503 || why != r2Busy {
+		t.Fatalf("past one user's share through a drop link: %d %v", code, why)
+	}
+	if code, _, _ := begin(link, "c.bin", 10<<20); code != 200 {
+		t.Fatalf("within the share, through a drop link: %d", code)
+	}
+	if code, _, _ := begin(rosa, "d.bin", 4<<20); code != 503 {
+		t.Fatalf("past the share, with what her link holds: %d", code)
 	}
 	// Others still have room, and an administrator all that is left.
-	if code, _ := begin(sam, "a.bin", 20<<20); code != 200 {
+	if code, _, _ := begin(sam, "a.bin", 20<<20); code != 200 {
 		t.Fatalf("another user: %d", code)
 	}
-	if code, _ := begin(admin, "a.bin", 24<<20); code != 200 {
+	if code, _, _ := begin(admin, "a.bin", 14<<20); code != 200 {
 		t.Fatalf("an administrator: %d", code)
 	}
-	if code, _ := begin(admin, "b.bin", 1); code != 503 {
-		t.Fatalf("past the room in all: %d", code)
+	if code, why, _ := begin(admin, "b.bin", 1); code != 503 || why != r2Busy {
+		t.Fatalf("past the room in all: %d %v", code, why)
 	}
 	// Given back, it can be had again.
 	if code, _ := e.call(rosa, "POST", "abort", map[string]any{"id": first}); code != 200 {
 		t.Fatalf("abort: %d", code)
 	}
-	if code, _ := begin(rosa, "b.bin", 20<<20); code != 200 {
+	if code, _, _ := begin(rosa, "b.bin", 20<<20); code != 200 {
 		t.Fatalf("after giving room back: %d", code)
 	}
 
 	// The share can be set.
 	e = newR2Env(t, func(c *config.R2) { c.MaxPendingBytesPerUser = 8 << 20 })
 	rosa = e.user("rosa", "user", 0)
-	if code, _ := e.call(rosa, "POST", "begin", map[string]any{"dir": "rosa", "name": "a.bin", "size": 9 << 20}); code != 413 {
-		t.Fatalf("past the configured share: %d", code)
+	if code, out := e.call(rosa, "POST", "begin", map[string]any{"dir": "rosa", "name": "a.bin", "size": 9 << 20}); code != 413 || out["max_bytes"] != float64(8<<20) {
+		t.Fatalf("past the configured share: %d %v", code, out)
+	}
+	// What the page is told, to send a larger file to the server itself.
+	admin = e.user("ada", "admin", 0)
+	for name, tc := range map[string]struct {
+		id   httpx.Identity
+		want int64
+	}{
+		"a user":                   {httpx.Identity{User: rosa.user}, 8 << 20},
+		"an administrator":         {httpx.Identity{User: admin.user}, 64 << 20},
+		"an administrator's token": {httpx.Identity{User: admin.user, Token: &store.APIToken{}}, 8 << 20},
+	} {
+		if got := e.r.MaxBytes(&tc.id); got != tc.want {
+			t.Errorf("the largest upload of %s: %d, want %d", name, got, tc.want)
+		}
+	}
+	if got := e.r.LinkMaxBytes(); got != 4<<20 {
+		t.Errorf("the largest upload through a drop link: %d", got)
+	}
+}
+
+// Whoever holds a drop link is a stranger. What they begin through it is
+// counted for that link, and takes at most the links' part of the owner's
+// share: it does not keep the owner, or the owner's other links, from
+// uploading.
+func TestR2LinksLeaveTheOwnerRoom(t *testing.T) {
+	e := newR2Env(t, nil) // 32 MiB for one user, 16 MiB of that for the user's drop links
+	rosa := e.user("rosa", "user", 0)
+	one, two := e.drop(rosa, "rosa/one"), e.drop(rosa, "rosa/two")
+	// An opening upload counts even before the bucket returns its ID.
+	ctx := context.Background()
+	for range r2MaxSendingPerLink {
+		if err := e.r.claimRoom(ctx, one, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.r.claimRoom(ctx, one, 1); err == nil {
+		t.Fatal("overlapping begins exceeded the link's sending limit")
+	}
+	if err := e.r.claimRoom(ctx, two, 16<<20-r2MaxSendingPerLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.r.claimRoom(ctx, two, 1); err == nil {
+		t.Fatal("overlapping begins exceeded the links' byte limit")
+	}
+	if err := e.r.claimRoom(ctx, rosa, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	e.r.unclaimRoom(rosa, 16<<20)
+	e.r.unclaimRoom(two, 16<<20-r2MaxSendingPerLink)
+	for range r2MaxSendingPerLink {
+		e.r.unclaimRoom(one, 1)
+	}
+	if e.r.opening != 0 || len(e.r.openingBy) != 0 {
+		t.Fatal("opening reservations leaked")
+	}
+	n := 0
+	begin := func(a *r2Actor, size int) (int, any) {
+		n++
+		in := map[string]any{"name": "f" + strconv.Itoa(n) + ".bin", "size": size}
+		if a.share == nil {
+			in["dir"] = a.user.Username
+		}
+		code, out := e.call(a, "POST", "begin", in)
+		return code, out["code"]
+	}
+	// One byte each, of which nothing is ever sent: as many uploads as one
+	// link may have being sent, for nothing.
+	for i := range r2MaxSendingPerLink {
+		if code, _ := begin(one, 1); code != 200 {
+			t.Fatalf("upload %d through a link: %d", i+1, code)
+		}
+	}
+	if code, why := begin(one, 1); code != 503 || why != r2Busy {
+		t.Fatalf("more uploads through one link than it may have being sent: %d %v", code, why)
+	}
+	if code, _ := begin(rosa, 1); code != 200 {
+		t.Fatalf("the owner, with a link of hers full of uploads: %d", code)
+	}
+	if code, _ := begin(two, 1); code != 200 {
+		t.Fatalf("another link of the owner's: %d", code)
+	}
+	// All the room the links may hold, through the second.
+	if code, _ := begin(two, 16<<20-r2MaxSendingPerLink-1); code != 200 {
+		t.Fatalf("the rest of the links' part: %d", code)
+	}
+	for _, link := range []*r2Actor{one, two} {
+		if code, why := begin(link, 1); code != 503 || why != r2Busy {
+			t.Fatalf("past the links' part of the share: %d %v", code, why)
+		}
+	}
+	// The rest of her share is the owner's whatever the links hold.
+	if code, _ := begin(rosa, 16<<20-1); code != 200 {
+		t.Fatalf("the owner, with her links holding all they may: %d", code)
+	}
+	if code, why := begin(rosa, 1); code != 503 || why != r2Busy {
+		t.Fatalf("past the share: %d %v", code, why)
+	}
+
+	// A user's own uploads being sent are counted too, apart from the links'.
+	sam := e.user("sam", "user", 0)
+	inbox := e.drop(sam, "sam/inbox")
+	for i := range r2MaxSending {
+		if code, _ := begin(sam, 1); code != 200 {
+			t.Fatalf("upload %d of a user's own: %d", i+1, code)
+		}
+	}
+	if code, why := begin(sam, 1); code != 503 || why != r2Busy {
+		t.Fatalf("more uploads of one user's than may be sent at once: %d %v", code, why)
+	}
+	if code, _ := begin(inbox, 1); code != 200 {
+		t.Fatalf("a link of a user who is sending all they may: %d", code)
+	}
+}
+
+// An API token is not the administrator whose account it belongs to: what
+// it begins is held to one user's share, and so cannot hold the whole room.
+// What the administrator uploads signed in is not counted against it.
+func TestR2RoomOfAnAdministratorsToken(t *testing.T) {
+	e := newR2Env(t, nil) // 64 MiB in all, 32 MiB for one user
+	admin := e.user("ada", "admin", 0)
+	token := *admin
+	token.identity = &httpx.Identity{User: admin.user, Access: admin.access, Token: &store.APIToken{}}
+	session := *admin
+	session.identity = &httpx.Identity{User: admin.user, Access: admin.access, Session: &store.Session{}}
+	begin := func(a *r2Actor, name string, size int) (int, any) {
+		code, out := e.call(a, "POST", "begin", map[string]any{"dir": "ada", "name": name, "size": size})
+		return code, out["code"]
+	}
+	if code, why := begin(&token, "huge.bin", 40<<20); code != 413 || why != r2TooLarge {
+		t.Fatalf("a token, more than one user's share at once: %d %v", code, why)
+	}
+	if code, _ := begin(&session, "own.bin", 24<<20); code != 200 {
+		t.Fatalf("the administrator: %d", code)
+	}
+	if code, _ := begin(&token, "a.bin", 20<<20); code != 200 {
+		t.Fatalf("a token, within the share: %d", code)
+	}
+	if code, why := begin(&token, "b.bin", 14<<20); code != 503 || why != r2Busy {
+		t.Fatalf("a token, past the share: %d %v", code, why)
+	}
+	// The room it left is still there for others, the administrator included.
+	if code, _ := begin(&session, "more.bin", 14<<20); code != 200 {
+		t.Fatalf("the administrator, with a token holding its share: %d", code)
+	}
+	if up, err := e.db.R2PendingOf(context.Background(), admin.user.ID, admin.owner); err != nil || up.OwnBytes != 20<<20 || up.Sending != 1 {
+		t.Fatalf("counted against the account's share: %+v %v", up, err)
 	}
 }
 
@@ -484,6 +723,72 @@ func TestR2DropTellsNothing(t *testing.T) {
 	// The owner is told where the file is.
 	if st := finish(owner, map[string]any{"dir": "rosa/inbox", "name": "taken.bin"}); st["name"] != "taken (2).bin" || st["path"] != "rosa/inbox/taken (2).bin" {
 		t.Fatalf("the owner's own upload answered %v", st)
+	}
+}
+
+// Where an upload through a drop link goes is decided when it is placed, not
+// only when it is begun: the uploader cannot learn what the folder held by
+// taking, in between, the name that the upload was given to go around it.
+func TestR2DropTellsNothingLater(t *testing.T) {
+	e := newR2Env(t, nil)
+	owner := e.user("rosa", "user", 0)
+	data := r2Data(1000)
+	// The same steps on a link whose folder holds a file "secret.txt" and on
+	// one whose folder does not: every answer must be the same.
+	probe := func(folder string, there bool) (answers []any) {
+		t.Helper()
+		link := e.drop(owner, "rosa/"+folder)
+		if there {
+			if err := os.WriteFile(filepath.Join(e.root, "rosa", folder, "secret.txt"), []byte("there before"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		say := func(code int, out map[string]any) {
+			delete(out, "id")
+			answers = append(answers, code, out)
+		}
+		// An upload into a folder of the file's name: begun, not yet sent.
+		code, out := e.call(link, "POST", "begin", map[string]any{"name": "f.bin", "relative_path": "secret.txt/d/f.bin", "size": len(data)})
+		id, _ := out["id"].(string)
+		say(code, out)
+		// A file of the name that a folder beside "secret.txt" would have.
+		other := e.completed(link, map[string]any{"name": "secret.txt (1)"}, data)
+		if up := e.pull(other); up.State != store.R2Done {
+			t.Fatalf("pull: %s %q", up.State, up.Error)
+		}
+		// The first upload is continued and completed.
+		say(e.call(link, "GET", "status?id="+id, nil))
+		e.send(link, id, data)
+		say(e.call(link, "POST", "complete", map[string]any{"id": id}))
+		up := e.pull(id)
+		say(e.call(link, "GET", "status?id="+id, nil))
+		if up.State != store.R2Done {
+			t.Fatalf("with secret.txt there (%v), the upload is %s %q", there, up.State, up.Error)
+		}
+		if got, _ := os.ReadFile(filepath.Join(e.root, filepath.FromSlash(up.FinalPath))); !bytes.Equal(got, data) {
+			t.Fatalf("the upload is not at %s", up.FinalPath)
+		}
+		if !strings.HasPrefix(up.FinalPath, "rosa/"+folder+"/") || files.Parent(up.FinalPath) != up.DestDir {
+			t.Fatalf("stored at %s, on record for %s", up.FinalPath, up.DestDir)
+		}
+		return answers
+	}
+	with, without := probe("with", true), probe("without", false)
+	if a, b := fmt.Sprint(with), fmt.Sprint(without); a != b {
+		t.Fatalf("the answers tell whether the file is there:\n%s\n%s", a, b)
+	}
+	if got, _ := os.ReadFile(filepath.Join(e.root, "rosa", "with", "secret.txt")); string(got) != "there before" {
+		t.Fatal("the file that was there was changed")
+	}
+	// It went around the file, and around the uploader's own.
+	if _, err := os.Stat(filepath.Join(e.root, "rosa", "with", "secret.txt (1) (1)", "d", "f.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(e.root, "rosa", "without", "secret.txt", "d", "f.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if left := e.staging(); len(left) != 0 {
+		t.Fatalf("left in staging: %v", left)
 	}
 }
 

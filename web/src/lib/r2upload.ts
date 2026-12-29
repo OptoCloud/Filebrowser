@@ -23,15 +23,30 @@ export interface R2Options {
   onProgress: (sent: number) => void;
   /** The file is in the bucket; the server is fetching it. */
   onFinishing: () => void;
+  /** The file is being sent after all: the bucket did not make it of its parts. */
+  onSending?: () => void;
 }
 
 /** An answer from the server (or the bucket) that is not a success. */
 export class R2Error extends Error {
   status: number;
+  /** What the server calls its answer, where it has a name for it. */
+  code?: string;
+  /** With the code r2_too_large: the largest file the bucket takes from this sender. */
+  max_bytes?: number;
   constructor(status: number, message: string) {
     super(message);
     this.status = status;
   }
+}
+
+/**
+ * Whether the server turned a file away from the bucket only: it is larger
+ * than the bucket takes from this sender, or the bucket has no room for it
+ * now. Nothing of it was sent, and it can go to the server itself instead.
+ */
+export function notForBucket(e: unknown): e is R2Error {
+  return e instanceof R2Error && (e.code === 'r2_too_large' || e.code === 'r2_busy');
 }
 
 const CONCURRENCY = 3;
@@ -123,7 +138,9 @@ export async function uploadViaR2(o: R2Options): Promise<string> {
         have = st.have ?? [];
       }
     } catch (e) {
-      if (signal.aborted) throw e;
+      // A failed lookup can leave an upload in progress. Starting another
+      // would duplicate it or consume its remaining quota.
+      if (signal.aborted || !(e instanceof R2Error) || e.status !== 404) throw e;
       id = null;
     }
   }
@@ -151,9 +168,50 @@ export async function uploadViaR2(o: R2Options): Promise<string> {
     }).catch(() => {});
   };
   signal.addEventListener('abort', giveUp, { once: true });
+  const lengthOf = (n: number) => (n === parts ? file.size - (n - 1) * partSize : partSize);
 
   try {
-    const lengthOf = (n: number) => (n === parts ? file.size - (n - 1) * partSize : partSize);
+    // Sent, completed and fetched; and once more from the top if the bucket
+    // turns out not to have made the file of its parts (see below).
+    for (let pass = 0; ; pass++) {
+      await send();
+      // In the bucket: the server now fetches the file, which takes a while for a large one.
+      o.onProgress(file.size);
+      o.onFinishing();
+      const st = await settled();
+      if (st.state === 'done') {
+        remember(o.resumeKey, null);
+        return st.name ?? file.name;
+      }
+      if (st.state === 'failed' || st.state === 'expired') {
+        remember(o.resumeKey, null);
+        throw new R2Error(422, st.error || 'The upload failed');
+      }
+      // The server took the upload for complete, and then put it back to being
+      // sent: the bucket refused to make the file of its parts (it may say so
+      // minutes after it was asked). The parts it still has need not be sent
+      // again, but the completion does. Should it come to this twice, the
+      // upload is left as it is, to be tried again from where it stands.
+      if (pass > 0) throw new R2Error(502, 'The upload could not be completed, try again');
+      state = 'uploading';
+      have = st.have ?? [];
+      o.onSending?.();
+    }
+  } finally {
+    signal.removeEventListener('abort', giveUp);
+  }
+
+  /** Waits for the upload to leave the states in which the server is at work on it. */
+  async function settled(): Promise<Status> {
+    for (let wait = 500; ; wait = Math.min(wait * 1.5, 5000)) {
+      const st = await call<Status>(o, 'GET', 'status?id=' + encodeURIComponent(uploadId));
+      if (st.state !== 'completing' && st.state !== 'uploaded' && st.state !== 'pulling') return st;
+      await sleep(wait, signal);
+    }
+  }
+
+  /** Sends the parts the bucket does not have and has the server complete the upload. */
+  async function send() {
     for (let round = 0; state === 'uploading'; round++) {
       const done = new Map(have.map((n) => [n, lengthOf(n)] as const));
       const inFlight = new Map<number, number>();
@@ -209,23 +267,5 @@ export async function uploadViaR2(o: R2Options): Promise<string> {
         have = Array.from({ length: parts }, (_, i) => i + 1).filter((n) => !missing.includes(n));
       }
     }
-
-    // In the bucket: the server now fetches the file, which takes a while for a large one.
-    o.onProgress(file.size);
-    o.onFinishing();
-    for (let wait = 500; ; wait = Math.min(wait * 1.5, 5000)) {
-      const st = await call<Status>(o, 'GET', 'status?id=' + encodeURIComponent(uploadId));
-      if (st.state === 'done') {
-        remember(o.resumeKey, null);
-        return st.name ?? file.name;
-      }
-      if (st.state === 'failed' || st.state === 'expired') {
-        remember(o.resumeKey, null);
-        throw new R2Error(422, st.error || 'The upload failed');
-      }
-      await sleep(wait, signal);
-    }
-  } finally {
-    signal.removeEventListener('abort', giveUp);
   }
 }

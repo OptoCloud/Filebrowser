@@ -61,16 +61,32 @@ type r2Begin struct {
 // r2ObjectPrefix is where uploads lie in the bucket, by upload id.
 const r2ObjectPrefix = "uploads/"
 
+// r2TooLarge and r2Busy are the codes of the two answers that turn a file
+// away from the bucket, but not from the server: it is larger than the bucket
+// ever takes from who sends it, or the bucket has no room for it now. Neither
+// says that the file may not be uploaded. The bucket is a way around what
+// lies in front of the server, not the only way in, so the page then sends
+// the file to the server itself, as it would without a bucket (see
+// upload.svelte.ts), and so may any other client. Nobody is kept from
+// uploading by what others hold in the bucket.
+const (
+	r2TooLarge = "r2_too_large"
+	r2Busy     = "r2_busy"
+)
+
 // refuse answers with a rejection, saying when to try again where that helps.
 func refuse(w http.ResponseWriter, err error) {
 	status, msg := rejection(err)
+	code := ""
 	switch status {
 	case http.StatusTooManyRequests:
 		w.Header().Set("Retry-After", "60")
 	case http.StatusServiceUnavailable:
+		// (Only claimRoom answers so.)
 		w.Header().Set("Retry-After", "600")
+		code = r2Busy
 	}
-	httpx.Error(w, status, msg)
+	httpx.ErrorCode(w, status, code, msg)
 }
 
 // begin starts an upload: it decides where the file would go and whether it
@@ -84,6 +100,13 @@ func (r *R2) begin(w http.ResponseWriter, req *http.Request, a *r2Actor) {
 	dir, name, lim, err := r.plan(ctx, a, in)
 	if err != nil {
 		refuse(w, err)
+		return
+	}
+	if most := r.most(a); in.Size > most {
+		// Waiting will not help. (The page knows the size, see MaxBytes, and
+		// does not ask; it is said again for a client that does.)
+		httpx.JSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error": "this file is larger than the upload buffer takes", "code": r2TooLarge, "max_bytes": most})
 		return
 	}
 	if err := r.claimRoom(ctx, a, in.Size); err != nil {
@@ -104,7 +127,7 @@ func (r *R2) begin(w http.ResponseWriter, req *http.Request, a *r2Actor) {
 		partSize *= 2
 	}
 	up := &store.R2Upload{ID: id, Owner: a.owner, UserID: a.user.ID, DestDir: dir, Name: name, Size: in.Size,
-		PartSize: partSize, ObjectKey: r2ObjectPrefix + id}
+		PartSize: partSize, ObjectKey: r2ObjectPrefix + id, Exempt: !a.limited()}
 	if err := r.open(ctx, up); err != nil {
 		undo()
 		slog.Error("r2 begin", "err", err)
@@ -132,17 +155,39 @@ func (r *R2) plan(ctx context.Context, a *r2Actor, in r2Begin) (dir, name string
 	return dir, name, lim, err
 }
 
-// r2Claim is what the uploads one user is beginning will hold.
+// r2Claim is what the uploads being begun will hold of one limit.
 type r2Claim struct {
 	bytes int64
 	n     int
 }
 
 // limited reports whether a's uploads count against one user's share of the
-// room. An administrator's own do not: they could change the limit anyway,
-// and a server with one user is theirs to fill. What comes through a drop
-// link always does, whoever made the link.
-func (a *r2Actor) limited() bool { return a.share != nil || !a.user.IsAdmin() }
+// room. Only those an administrator makes signed in do not: they could
+// change the limit anyway, and a server with one user is theirs to fill. An
+// API token of an administrator's is not the administrator: it cannot change
+// the configuration, it is what a script or a camera holds, and what it
+// begins is held to the share like any user's. What comes through a drop link
+// always is, whoever made the link.
+func (a *r2Actor) limited() bool {
+	return a.share != nil || !a.user.IsAdmin() || (a.identity != nil && a.identity.Token != nil)
+}
+
+// linksOf names the limit on what comes through all the drop links of one
+// user together.
+func linksOf(userID int64) string { return "l:" + strconv.FormatInt(userID, 10) }
+
+// budgets names the limits that an upload of a's is counted against while it
+// is being begun: the user's own, or the drop link's and that of the user's
+// links together.
+func (a *r2Actor) budgets() []string {
+	switch {
+	case a.share != nil:
+		return []string{a.owner, linksOf(a.user.ID)}
+	case a.limited():
+		return []string{userOwner(a.user.ID)}
+	}
+	return nil
+}
 
 // userRoom is the share of the room that one user's uploads may hold.
 func (r *R2) userRoom() int64 {
@@ -152,13 +197,51 @@ func (r *R2) userRoom() int64 {
 	return r.cfg.MaxPendingBytes / 2
 }
 
+// linkRoom is the part of one user's share that the uploads through that
+// user's drop links may hold: the rest is the user's own whatever is sent
+// to the links.
+func (r *R2) linkRoom() int64 { return r.userRoom() / 2 }
+
+// most is the largest file that the bucket ever takes from a: all that a's
+// uploads may hold of it at once.
+func (r *R2) most(a *r2Actor) int64 {
+	switch {
+	case a.share != nil:
+		return r.linkRoom()
+	case a.limited():
+		return r.userRoom()
+	}
+	return r.cfg.MaxPendingBytes
+}
+
+// MaxBytes is the largest file that a request acting as id can send through
+// the bucket. The page is told, beside the size from which files go there,
+// so that it sends a larger one to the server itself (see r2TooLarge).
+func (r *R2) MaxBytes(id *httpx.Identity) int64 {
+	return r.most(&r2Actor{user: id.User, identity: id})
+}
+
+// LinkMaxBytes is MaxBytes for the uploaders on a drop link.
+func (r *R2) LinkMaxBytes() int64 { return r.linkRoom() }
+
 // claimRoom takes room in the bucket for an upload of size bytes that is
 // being begun (what the bucket may hold at once is bounded, being what it can
 // cost), until unclaimRoom. The room is shared, and holding it costs nothing
-// until the upload is sent, so no one user may take all of it: the uploads
-// counted against one user's quota (their own and those through their drop
-// links) hold at most userRoom together, and r2MaxSending of them at most
-// are being sent. Errors are rejections.
+// until the upload is sent, so no one may take all of it:
+//
+//   - the uploads counted against one user's quota (their own and those
+//     through their drop links) hold at most userRoom together;
+//   - those through the user's drop links hold at most linkRoom of that, and
+//     r2MaxSendingPerLink through one link are being sent at once;
+//   - r2MaxSending of the user's own are being sent at once.
+//
+// A link is used by strangers, so what they begin never counts against how
+// many uploads the link's owner may be sending, nor against another link's
+// count, and never takes more than linkRoom from the owner: whoever holds a
+// link can keep others from the bucket's room for that link, and from the
+// room the owner's links share, but leaves the owner the rest of the share.
+// (And what finds no room goes to the server itself, see r2Busy.) Errors are
+// rejections.
 func (r *R2) claimRoom(ctx context.Context, a *r2Actor, size int64) error {
 	busy := reject(http.StatusServiceUnavailable, "too many large uploads are in progress, try again later")
 	r.roomMu.Lock()
@@ -172,21 +255,29 @@ func (r *R2) claimRoom(ctx context.Context, a *r2Actor, size int64) error {
 		return busy
 	}
 	if a.limited() {
-		room := r.userRoom()
-		if size > room {
-			// Waiting will not help.
-			return reject(http.StatusRequestEntityTooLarge, "this file is larger than the upload buffer takes from one account")
-		}
-		held, sending, err := r.store.R2PendingOf(ctx, a.user.ID, a.user.IsAdmin())
+		held, err := r.store.R2PendingOf(ctx, a.user.ID, a.owner)
 		if err != nil {
 			slog.Error("r2 pending", "err", err)
 			return reject(http.StatusInternalServerError, "internal error")
 		}
-		mine := r.openingBy[a.user.ID]
-		if size > room-held-mine.bytes || sending+mine.n >= r2MaxSending {
+		own, links, mine := r.openingBy[userOwner(a.user.ID)], r.openingBy[linksOf(a.user.ID)], r.openingBy[a.owner]
+		if size > r.userRoom()-held.OwnBytes-held.LinkBytes-own.bytes-links.bytes {
 			return busy
 		}
-		r.openingBy[a.user.ID] = r2Claim{bytes: mine.bytes + size, n: mine.n + 1}
+		sending := r2MaxSending
+		if a.share != nil {
+			sending = r2MaxSendingPerLink
+			if size > r.linkRoom()-held.LinkBytes-links.bytes {
+				return busy
+			}
+		}
+		if held.Sending+mine.n >= sending {
+			return busy
+		}
+	}
+	for _, k := range a.budgets() {
+		c := r.openingBy[k]
+		r.openingBy[k] = r2Claim{bytes: c.bytes + size, n: c.n + 1}
 	}
 	r.opening += size
 	return nil
@@ -196,11 +287,11 @@ func (r *R2) unclaimRoom(a *r2Actor, size int64) {
 	r.roomMu.Lock()
 	defer r.roomMu.Unlock()
 	r.opening -= size
-	if a.limited() {
-		if mine := r.openingBy[a.user.ID]; mine.n <= 1 {
-			delete(r.openingBy, a.user.ID)
+	for _, k := range a.budgets() {
+		if c := r.openingBy[k]; c.n <= 1 {
+			delete(r.openingBy, k)
 		} else {
-			r.openingBy[a.user.ID] = r2Claim{bytes: mine.bytes - size, n: mine.n - 1}
+			r.openingBy[k] = r2Claim{bytes: c.bytes - size, n: c.n - 1}
 		}
 	}
 }
@@ -237,16 +328,31 @@ func (r *R2) open(ctx context.Context, up *store.R2Upload) (err error) {
 	return err
 }
 
+// reaches reports whether a can still write where an upload of its own
+// goes. On a drop link that is wherever the upload would be placed now, not
+// only the folder it was begun for (see Uploads.dropDest).
+func (r *R2) reaches(a *r2Actor, dest string) bool {
+	if a.share != nil {
+		_, err := r.u.dropDest(a.share, dest)
+		return err == nil
+	}
+	return r.canWriteDestination(a.access, dest)
+}
+
 // own loads the upload id if it is the actor's and in state. The actor must
 // also still be able to write where it goes: a token of the user's that may
 // write only to one folder cannot touch the user's uploads to another.
 func (r *R2) own(w http.ResponseWriter, req *http.Request, a *r2Actor, id, state string) *store.R2Upload {
 	up, err := r.store.R2Upload(req.Context(), id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		httpx.InternalError(w, req, err)
+		return nil
+	}
 	if err != nil || up.Owner != a.owner {
 		httpx.Error(w, http.StatusNotFound, "not found")
 		return nil
 	}
-	if !r.canWriteDestination(a.access, a.share, up.DestDir) {
+	if !r.reaches(a, up.DestDir) {
 		httpx.Error(w, http.StatusNotFound, "not found")
 		return nil
 	}

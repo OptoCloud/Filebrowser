@@ -275,7 +275,7 @@ func (s *Server) handleShareInfo(w http.ResponseWriter, r *http.Request) {
 		lim := s.shares.Limits(sh)
 		info["ask_name"] = sh.AskName
 		if s.r2 != nil {
-			info["r2_threshold"] = s.cfg.R2.Threshold
+			info["r2_threshold"], info["r2_max_bytes"] = s.cfg.R2.Threshold, s.r2.LinkMaxBytes()
 		}
 		info["max_file_bytes"], info["allowed_types"] = lim.FileBytes, lim.Types
 		info["bytes_left"], info["files_left"] = int64(-1), -1

@@ -17,7 +17,9 @@
   // With an upload bucket on the server, large files go through it.
   $effect(() => {
     appUploader.r2 =
-      me?.r2_threshold !== undefined ? { base: '/api/r2/', threshold: me.r2_threshold } : null;
+      me?.r2_threshold !== undefined
+        ? { base: '/api/r2/', threshold: me.r2_threshold, max: me.r2_max_bytes }
+        : null;
   });
   const shareMode = $derived(page.url.pathname.startsWith('/s/'));
   let menuOpen = $state(false);

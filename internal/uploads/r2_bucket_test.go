@@ -309,8 +309,38 @@ func (e *r2Env) row(id string) *store.R2Upload {
 // pull has the worker try the upload once, whatever wait it is under.
 func (e *r2Env) pull(id string) *store.R2Upload {
 	e.t.Helper()
-	e.r.pullOne(context.Background(), e.row(id))
+	return e.pullAt(id, time.Now())
+}
+
+// pullAt is pull at another time than now.
+func (e *r2Env) pullAt(id string, now time.Time) *store.R2Upload {
+	e.t.Helper()
+	e.r.pullOne(context.Background(), e.row(id), now)
 	return e.row(id)
+}
+
+// interrupt has a pull of the upload begin and never return, n times.
+func (e *r2Env) interrupt(id string, n int) {
+	e.t.Helper()
+	for range n {
+		if ok, err := e.db.MoveR2Upload(context.Background(), id, store.R2Uploaded, store.R2Pulling); err != nil || !ok {
+			e.t.Fatalf("interrupt: %v", err)
+		}
+		if err := e.db.RequeueInterruptedPulls(context.Background()); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// completed is an upload of data by a that is in the bucket, to be pulled.
+func (e *r2Env) completed(a *r2Actor, in map[string]any, data []byte) string {
+	e.t.Helper()
+	id := e.begin(a, in, len(data))
+	e.send(a, id, data)
+	if code, out := e.call(a, "POST", "complete", map[string]any{"id": id}); code != 200 {
+		e.t.Fatalf("complete: %d %v", code, out)
+	}
+	return id
 }
 
 // r2Data is a file of n bytes that is not the same in every part.

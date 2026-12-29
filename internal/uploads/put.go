@@ -4,8 +4,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
+	"net/http"
 	"os"
+	"strconv"
 	"syscall"
+
+	tushandler "github.com/tus/tusd/v2/pkg/handler"
 
 	"filebrowser/internal/audit"
 	"filebrowser/internal/auth"
@@ -22,7 +27,8 @@ var (
 // Put stores body as dir/name for id in one request, for the clients that
 // cannot speak tus (curl, ShareX, a camera). Like a tus upload it is staged
 // on the destination's filesystem, counted against the quota and never
-// overwrites; unlike one it cannot be resumed, and a request body is as
+// overwrites. Only a completed body whose final authorization check
+// failed transiently can be resumed via tus. A request body is as
 // large as the proxy in front allows (100 MB behind Cloudflare). size is the
 // body's length if it is known, else -1.
 func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string, body io.Reader, size int64) (string, int64, error) {
@@ -45,7 +51,8 @@ func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string,
 		return "", 0, ErrTooLarge
 	}
 	stage, _ := u.files.FS.ReservedDir(dir, "uploads")
-	staged := stage + "/put-" + auth.NewToken(16)
+	uploadID := "put-" + auth.NewToken(16)
+	staged := stage + "/" + uploadID
 	// The quota is taken before anything is written, so the staged file is
 	// bounded by it: what the size is not known of may have what is left.
 	least, most := size, size
@@ -62,9 +69,9 @@ func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string,
 	if err != nil {
 		return "", 0, err
 	}
-	placed := false
+	keep := false
 	defer func() {
-		if !placed {
+		if !keep {
 			_ = root.Remove(staged)
 		}
 	}()
@@ -88,9 +95,26 @@ func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string,
 	// as, and whether that may write here, is asked again now that it is in:
 	// a request held open must not store a file for a session that has ended,
 	// a token that is revoked or a grant that is gone.
-	if id, err = id.Current(); err != nil {
+	fresh, err := current(id)
+	if err != nil {
+		if n > 0 && !definiteRefusal(err) {
+			// Transfer the file to the tus store before releasing the PUT reservation.
+			info := tushandler.FileInfo{ID: uploadID, Size: n, MetaData: tushandler.MetaData{"filename": name},
+				Storage: map[string]string{storageDir: stage, storageOwner: userOwner(id.User.ID),
+					storageUser: strconv.FormatInt(id.User.ID, 10), storageDest: dir, storageName: name}}
+			up := rootUpload{root: root, info: info}
+			u.files.RestoreReservation(uploadID, id.User.ID, n)
+			if saveErr := up.writeInfo(); saveErr != nil {
+				u.files.Release(uploadID)
+				slog.Error("save upload for retry", "err", saveErr)
+				return "", 0, err
+			}
+			keep = true // the tus store now owns the staged file
+			return "", 0, resumableError(err, uploadID)
+		}
 		return "", 0, err
 	}
+	id = fresh
 	if dir, err = u.files.FS.Authorize(id.Access, dir, files.PermWrite); err != nil {
 		return "", 0, err
 	}
@@ -98,8 +122,23 @@ func (u *Uploads) Put(ctx context.Context, id *httpx.Identity, dir, name string,
 	if err != nil {
 		return "", 0, err
 	}
-	placed = true
+	keep = true
 	u.files.AddUsage(id.User.ID, n)
 	u.audit.Log(ctx, audit.FileUpload, final, map[string]any{"size": n})
 	return final, n, nil
+}
+
+// Keep the original response and tell the caller where to resume.
+func resumableError(err error, uploadID string) error {
+	ref := httpx.Refusal{Status: http.StatusInternalServerError, Body: []byte(`{"error":"internal error"}`),
+		Header: http.Header{"Content-Type": {"application/json"}}}
+	if original, ok := errors.AsType[*httpx.Refusal](err); ok {
+		ref = *original
+		ref.Header = original.Header.Clone()
+	}
+	if ref.Header == nil {
+		ref.Header = make(http.Header)
+	}
+	ref.Header.Set("Upload-Location", AppPrefix+uploadID)
+	return &ref
 }
