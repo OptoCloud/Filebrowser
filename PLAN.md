@@ -116,8 +116,12 @@ internet -> Cloudflare Tunnel -> Go binary (unprivileged LXC on pve01)
 
 - ffmpeg/ffprobe always run as subprocesses, never linked in-process.
 - Sandbox: read-only access to the input only (passed as a file descriptor/handle), no network, CPU/memory/time limits: bubblewrap + prlimit on Linux, AppContainer + Job Object on Windows. Only whitelisted demuxers and decoders are used.
+- The limits apply unless the config turns them off: a config without `memory_limit_mb` gets 4096 MB per run, not "no limit".
+- bubblewrap also loads a seccomp filter (no new namespaces, no sockets, no kernel keyring, tracing or BPF). The filter is part of the sandbox: where it cannot be installed (an architecture other than amd64 and arm64, no descriptor left for it) the tool is not run, and outside dev mode the server does not start. Only `media.seccomp = false` runs bubblewrap without it.
+- Each run on Windows has an AppContainer of its own, so one run cannot open what another was granted. A job's output loses the access list it had in the job directory when it is moved into the cache.
+- Cache files are found by their cache key and opened through an `os.Root` on `cache_dir`. A path stored in PostgreSQL (`thumbnails.thumb_path`, `media_cache.cache_path`) is never opened, and deletes only a cache file of its kind.
 - Pure-Go decoders for JPEG/PNG/GIF thumbnails; ffmpeg only for video frames and formats like HEIC.
-- Concurrency caps for media jobs, per user and globally.
+- Concurrency caps for media jobs, per user and globally. Short tasks (probe, thumbnails, subtitles) share four slots, of which one user holds at most two; a share link's thumbnails count against its owner.
 
 ### Audit and assurance
 

@@ -1,6 +1,8 @@
 package sandbox
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -12,7 +14,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ContainerName identifies the AppContainer; its SID is derived from it.
+// ContainerName starts the name of every AppContainer. Each run gets a
+// container of its own (see newContainerSID).
 const ContainerName = "filebrowser.media"
 
 var (
@@ -24,6 +27,9 @@ var (
 )
 
 const processSuspendResume = 0x0800
+
+// writeAccess is what a run gets on its job directory and the files in it.
+const writeAccess = windows.GENERIC_READ | windows.GENERIC_WRITE | windows.GENERIC_EXECUTE | windows.DELETE
 
 func launch(args []string) int {
 	if len(args) == 0 {
@@ -39,20 +45,26 @@ func launch(args []string) int {
 }
 
 func run(args []string) (int, error) {
-	sid, err := ContainerSID()
+	sid, err := newContainerSID()
 	if err != nil {
 		return 0, err
 	}
 	writeDir := os.Getenv(EnvWrite)
 	if writeDir != "" {
-		if err := grant(writeDir, sid, windows.GENERIC_ALL, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT); err != nil {
+		// To read, write and delete there, but not full control: that would
+		// let the process rewrite the access lists of what it leaves behind.
+		if err := grant(writeDir, sid, writeAccess, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT); err != nil {
 			return 0, fmt.Errorf("grant %s: %w", writeDir, err)
 		}
 	}
 	// The executable must be readable by the container. Binaries under
-	// Program Files already are; elsewhere grant it (best effort: this fails
-	// when the service account does not own the file).
-	_ = grant(args[0], sid, windows.GENERIC_READ|windows.GENERIC_EXECUTE, windows.NO_INHERITANCE)
+	// Program Files already are, through the entry for all AppContainers that
+	// they carry; elsewhere add that entry (best effort: this fails when the
+	// service account does not own the file). Not one for this run's
+	// container: such entries would pile up on the file.
+	if all, err := windows.CreateWellKnownSid(windows.WinBuiltinAnyPackageSid); err == nil {
+		_ = grant(args[0], all, windows.GENERIC_READ|windows.GENERIC_EXECUTE, windows.NO_INHERITANCE)
+	}
 
 	token, err := lowBoxToken(sid)
 	if err != nil {
@@ -98,9 +110,23 @@ func run(args []string) (int, error) {
 	return 0, err
 }
 
-// ContainerSID returns the AppContainer SID for ContainerName.
-func ContainerSID() (*windows.SID, error) {
-	name, err := windows.UTF16PtrFromString(ContainerName)
+// newContainerSID returns the SID of a new AppContainer, for one run. Were
+// every run in the same container, each could open what any other was granted
+// or left behind: another job's scratch directory while that job runs, and
+// its outputs afterwards. A SID follows from a container's name, so a random
+// name gives one that no other process has had or will have.
+func newContainerSID() (*windows.SID, error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return nil, err
+	}
+	return containerSID(ContainerName + "." + hex.EncodeToString(id[:]))
+}
+
+// containerSID returns the SID of the AppContainer called name. No profile
+// has to exist for it.
+func containerSID(containerName string) (*windows.SID, error) {
+	name, err := windows.UTF16PtrFromString(containerName)
 	if err != nil {
 		return nil, err
 	}
@@ -162,6 +188,24 @@ func newJob() (windows.Handle, error) {
 		return 0, fmt.Errorf("job UI limits: %w", err)
 	}
 	return job, nil
+}
+
+// ResetACL replaces the access list of the file at path with the one it
+// inherits from the directory it is in now. A file moved within a volume
+// keeps the list it had: for a job output that is the sandbox's full control
+// (inherited from the job directory) and whatever the sandboxed process,
+// which could change the list, put there for later.
+func ResetACL(path string) error {
+	// An ACL without entries is its header alone (struct ACL in winnt.h):
+	// ACL_REVISION, and its own size.
+	empty := struct {
+		revision, sbz1      byte
+		size, entries, sbz2 uint16
+	}{revision: 2, size: 8}
+	// No entries of its own and not protected: only inherited ones remain.
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil,
+		(*windows.ACL)(unsafe.Pointer(&empty)), nil) // #nosec G103 -- Win32 call with a pointer to a live Go value
 }
 
 // grant adds an allow ACE for sid to path's DACL.

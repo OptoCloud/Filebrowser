@@ -45,12 +45,16 @@ ffprobe = "/usr/lib/jellyfin-ffmpeg/ffprobe"
 # "bwrap" (Linux default) or "appcontainer" (Windows default); "none" requires dev mode.
 # On Windows set ffmpeg/ffprobe to the .exe paths.
 sandbox = "bwrap"
+# bwrap only: also require the sandbox's system call filter. Where it cannot
+# be installed (it exists for amd64 and arm64) media tools are not run and the
+# server does not start; false runs bubblewrap without the filter.
+seccomp = true
 max_jobs = 2
 max_jobs_per_user = 1
 job_timeout = "2h"
 probe_timeout = "30s"
 cache_max_bytes = 214748364800
-memory_limit_mb = 4096   # memory limit per ffmpeg run (prlimit / Job Object), 0 = off
+memory_limit_mb = 4096   # memory limit per ffmpeg run (prlimit / Job Object), 0 = off; 4096 if left out
 cpu_seconds = 3600       # CPU-time limit per ffmpeg run (prlimit / Job Object), 0 = off
 external_url_ttl = "6h"
 

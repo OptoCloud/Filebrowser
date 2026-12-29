@@ -118,6 +118,10 @@ type Media struct {
 	// Sandbox is "bwrap" (default on Linux), "appcontainer" (default on
 	// Windows) or "none".
 	Sandbox string `toml:"sandbox"`
+	// Seccomp requires the system call filter in the bwrap sandbox (default
+	// true): where the filter cannot be installed, media tools are not run.
+	// false runs bubblewrap without it.
+	Seccomp bool `toml:"seccomp"`
 	// Wrapper is an extra command prefix, e.g. ["sudo", "-n", "-u", "fbmedia"].
 	Wrapper        []string `toml:"wrapper"`
 	MaxJobs        int      `toml:"max_jobs"`
@@ -125,7 +129,8 @@ type Media struct {
 	JobTimeout     Duration `toml:"job_timeout"`
 	ProbeTimeout   Duration `toml:"probe_timeout"`
 	CacheMaxBytes  int64    `toml:"cache_max_bytes"`
-	// MemoryLimitMB and CPUSeconds are enforced with prlimit when > 0 (Linux).
+	// MemoryLimitMB and CPUSeconds bound each media tool process when > 0:
+	// prlimit on Linux (address space, CPU time), the Job Object on Windows.
 	MemoryLimitMB int `toml:"memory_limit_mb"`
 	CPUSeconds    int `toml:"cpu_seconds"`
 	// ExternalURLTTL is the lifetime of signed "Open in VLC" URLs.
@@ -218,11 +223,15 @@ func Default() Config {
 			FFmpeg:         "ffmpeg",
 			FFprobe:        "ffprobe",
 			Sandbox:        defaultSandbox(),
+			Seccomp:        true,
 			MaxJobs:        2,
 			MaxJobsPerUser: 1,
 			JobTimeout:     Duration{2 * time.Hour},
 			ProbeTimeout:   Duration{30 * time.Second},
 			CacheMaxBytes:  200 << 30,
+			// A config that leaves the limit out must not mean "no limit": the
+			// tools would share all of the server's memory.
+			MemoryLimitMB:  4096,
 			CPUSeconds:     3600,
 			ExternalURLTTL: Duration{6 * time.Hour},
 		},
@@ -335,6 +344,9 @@ func (c Config) Validate() error {
 		}
 	default:
 		errs = append(errs, errors.New(`media.sandbox must be "bwrap", "appcontainer" or "none"`))
+	}
+	if c.Media.MemoryLimitMB < 0 || c.Media.CPUSeconds < 0 {
+		errs = append(errs, errors.New("media.memory_limit_mb and media.cpu_seconds cannot be negative (0 turns a limit off)"))
 	}
 	if c.Media.Sandbox == "none" && !c.Dev {
 		errs = append(errs, errors.New(`media.sandbox = "none" runs ffmpeg on untrusted files without isolation; use "bwrap" (Linux) or "appcontainer" (Windows)`))

@@ -40,32 +40,35 @@ func CanThumbnail(mime string) bool {
 		mime == "image/heic" || mime == "image/heif" || mime == "image/avif" || mime == "image/tiff"
 }
 
-// Thumbnail returns the path of a cached JPEG thumbnail, generating it lazily.
-func (s *Service) Thumbnail(ctx context.Context, path string) (string, error) {
+// Thumbnail opens the cached JPEG thumbnail of a file, generating it lazily.
+func (s *Service) Thumbnail(ctx context.Context, path string) (*os.File, error) {
 	mime := files.MimeType(path)
 	if !CanThumbnail(mime) {
-		return "", ErrNoThumbnail
+		return nil, ErrNoThumbnail
 	}
 	fi, err := s.fs.Stat(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if fi.IsDir() {
-		return "", ErrNoThumbnail
+		return nil, ErrNoThumbnail
 	}
 	size, mtime := fi.Size(), fi.ModTime().UnixNano()
-	if p, err := s.store.Thumbnail(ctx, path, size, mtime); err == nil {
-		if cached(p) {
-			return p, nil
+	key := cacheKey(path, fi, "thumb")
+	name := cacheName("thumbs", key, ".jpg")
+	// The row says that the thumbnail was made; where it is follows from the
+	// key, not from the path stored with it.
+	if _, err := s.store.Thumbnail(ctx, path, size, mtime); err == nil {
+		if f, err := s.openCache(name, true); err == nil {
+			return f, nil
 		}
 	} else if !errors.Is(err, store.ErrNotFound) {
-		return "", err
+		return nil, err
 	}
-	key := cacheKey(path, fi, "thumb")
 	if s.noThumb.has(key) {
-		return "", ErrNoThumbnail
+		return nil, ErrNoThumbnail
 	}
-	p, err := s.thumbs.do(ctx, key, func(ctx context.Context) (string, error) {
+	_, err = s.thumbs.do(ctx, key, func(ctx context.Context) (string, error) {
 		out, err := s.cachePath("thumbs", key, ".jpg")
 		if err != nil {
 			return "", err
@@ -78,11 +81,9 @@ func (s *Service) Thumbnail(ctx context.Context, path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		old, err := s.store.PutThumbnail(context.WithoutCancel(ctx), path, size, mtime, out)
-		if old != "" {
-			_ = os.Remove(old)
-		}
-		return out, err
+		old, err := s.store.PutThumbnail(context.WithoutCancel(ctx), path, size, mtime, name)
+		s.removeStored(old, "thumbs", ".jpg", name)
+		return name, err
 	})
 	// A file that cannot be thumbnailed is not tried again for a while, or
 	// every listing of its folder would decode it or run ffmpeg on it anew.
@@ -90,7 +91,14 @@ func (s *Service) Thumbnail(ctx context.Context, path string) (string, error) {
 	if errors.Is(err, ErrNoThumbnail) && ctx.Err() == nil {
 		s.noThumb.add(key)
 	}
-	return p, err
+	if err != nil {
+		return nil, err
+	}
+	f, err := s.openCache(name, false)
+	if err != nil {
+		return nil, files.ErrNotFound
+	}
+	return f, nil
 }
 
 // failures remembers, for a time, the files (by cache key: path, size and
@@ -136,12 +144,13 @@ func (f *failures) add(key string) {
 }
 
 func (s *Service) thumbImage(ctx context.Context, path, out string) error {
-	select {
-	case s.thumbSem <- struct{}{}:
-		defer func() { <-s.thumbSem }()
-	case <-ctx.Done():
-		return ctx.Err()
+	// In turn among those asking: one user's folder of large images must not
+	// keep everyone else's thumbnails waiting behind all of it.
+	release, err := s.thumbSem.acquire(ctx)
+	if err != nil {
+		return err
 	}
+	defer release()
 	f, fi, err := s.fs.OpenFile(path)
 	if err != nil {
 		return err

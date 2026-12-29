@@ -47,37 +47,38 @@ func (s *Service) Sidecars(a *files.Access, videoPath string) []Subtitle {
 	return out
 }
 
-// Subtitle returns a cached WebVTT file for an embedded track (track >= 0)
-// or a sidecar subtitle file at subPath.
-func (s *Service) Subtitle(ctx context.Context, srcPath string, track int) (string, error) {
+// Subtitle opens the cached WebVTT file for an embedded track (track >= 0)
+// or a sidecar subtitle file at subPath, making it first if need be.
+func (s *Service) Subtitle(ctx context.Context, srcPath string, track int) (*os.File, error) {
 	fi, err := s.fs.Stat(srcPath)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if fi.IsDir() || fi.Size() > 4<<30 {
-		return "", files.ErrBadPath
+		return nil, files.ErrBadPath
 	}
 	if track < 0 && fi.Size() > 20<<20 {
-		return "", files.ErrBadPath
+		return nil, files.ErrBadPath
 	}
 	if track >= 0 {
 		p, err := s.Probe(ctx, srcPath)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		if !hasStream(p, track, "subtitle") {
-			return "", files.ErrNotFound
+			return nil, files.ErrNotFound
 		}
 	}
 	key := cacheKey(srcPath, fi, "sub"+strconv.Itoa(track))
+	name := cacheName("subs", key, ".vtt")
+	if f, err := s.openCache(name, true); err == nil {
+		return f, nil
+	}
 	out, err := s.cachePath("subs", key, ".vtt")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if cached(out) {
-		return out, nil
-	}
-	return s.subs.do(ctx, key, func(ctx context.Context) (string, error) {
+	_, err = s.subs.do(ctx, key, func(ctx context.Context) (string, error) {
 		release, err := s.runner.AcquireLight(ctx)
 		if err != nil {
 			return "", err
@@ -115,6 +116,14 @@ func (s *Service) Subtitle(ctx context.Context, srcPath string, track int) (stri
 		}); err != nil {
 			return "", err
 		}
-		return out, nil
+		return name, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	f, err := s.openCache(name, false)
+	if err != nil {
+		return nil, files.ErrNotFound
+	}
+	return f, nil
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,7 @@ import (
 
 	"filebrowser/internal/config"
 	"filebrowser/internal/files"
+	"filebrowser/internal/sandbox"
 	"filebrowser/internal/store"
 )
 
@@ -34,7 +36,7 @@ type Service struct {
 	// noThumb holds the files a thumbnail could not be made for.
 	noThumb failures
 	// thumbSem bounds pure-Go image decoding (memory heavy).
-	thumbSem chan struct{}
+	thumbSem *turns
 
 	jobsMu         sync.Mutex
 	jobs           map[string]*Job
@@ -63,19 +65,26 @@ func NewService(cfg config.Media, st *store.Store, fsys *files.FS, filesRoot, ca
 			return nil, err
 		}
 	}
+	// What the operator turned off is said once, where it will be seen.
+	if cfg.Sandbox == "bwrap" && !cfg.Seccomp {
+		slog.Warn("media.seccomp = false: ffmpeg runs in bubblewrap without the system call filter")
+	}
+	if cfg.MemoryLimitMB <= 0 {
+		slog.Warn("media.memory_limit_mb = 0: ffmpeg runs without a memory limit of its own")
+	}
 	return &Service{
 		cfg: cfg, store: st, fs: fsys, filesRoot: abs, cacheDir: cacheAbs,
 		runner:   NewRunner(cfg),
-		thumbSem: make(chan struct{}, 2), // up to 80 MP each, about 320 MB decoded
+		thumbSem: newTurns(2), // up to 80 MP each, about 320 MB decoded
 		jobs:     map[string]*Job{},
 		hls:      map[string]*hlsSession{},
 	}, nil
 }
 
 // SelfTest runs ffmpeg through the configured sandbox once, so a sandbox that
-// cannot start (for example bubblewrap in an LXC container without nesting)
-// or an ffmpeg without the fd: protocol (older than 6.0) fails at startup
-// instead of on every request.
+// cannot start (for example bubblewrap in an LXC container without nesting),
+// one that would lack its system call filter, or an ffmpeg without the fd:
+// protocol (older than 6.0) fails at startup instead of on every request.
 func (s *Service) SelfTest(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -123,13 +132,14 @@ func cacheKey(path string, fi fs.FileInfo, extra string) string {
 	return hex.EncodeToString(h[:16])
 }
 
-// shard spreads cache files over 256 subdirectories.
+// cachePath is the path at which to write the cache file of kind for key
+// (see cacheName), with its directory made.
 func (s *Service) cachePath(kind, key, ext string) (string, error) {
-	dir := filepath.Join(s.cacheDir, kind, key[:2])
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	p := filepath.Join(s.cacheDir, filepath.FromSlash(cacheName(kind, key, ext)))
+	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, key+ext), nil
+	return p, nil
 }
 
 // streamArgs maps the video stream (copied, or none) and the variant's audio
@@ -176,7 +186,8 @@ func (s *Service) OpenVariant(ctx context.Context, path, variant string) (*os.Fi
 	} else if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(e.CachePath)
+	// The row says that the variant was made; where it is follows from the key.
+	f, err := s.openCache(cacheName("media", cacheKey(path, fi, variant), ".mp4"), false)
 	if err != nil {
 		_ = s.store.DeleteMediaCache(ctx, path, variant)
 		return nil, files.ErrNotFound
@@ -215,7 +226,7 @@ func (s *Service) Evict(ctx context.Context) {
 			if total <= s.cfg.CacheMaxBytes {
 				return
 			}
-			_ = os.Remove(e.CachePath)
+			s.removeStored(e.CachePath, "media", ".mp4", "")
 			if err := s.store.DeleteMediaCache(ctx, e.SourcePath, e.Variant); err != nil {
 				return
 			}
@@ -236,7 +247,10 @@ func (s *Service) jobDir() (string, func(), error) {
 	return dir, func() { _ = os.RemoveAll(dir) }, nil
 }
 
-// publish checks a job output and moves it into the cache.
+// publish checks a job output and moves it into the cache. The process that
+// wrote it has exited by now. What it could do to the file besides writing
+// it must not come along: a moved file keeps the access list it had in the
+// job directory, with the sandbox's entry and any the process added itself.
 func publish(tmp, out string, check func(*os.File) error) error {
 	fi, err := os.Lstat(tmp)
 	if err != nil {
@@ -256,5 +270,12 @@ func publish(tmp, out string, check func(*os.File) error) error {
 			return fmt.Errorf("%w: %v", ErrConvert, err)
 		}
 	}
-	return os.Rename(tmp, out)
+	if err := os.Rename(tmp, out); err != nil {
+		return err
+	}
+	if err := sandbox.ResetACL(out); err != nil {
+		_ = os.Remove(out)
+		return fmt.Errorf("publish %s: %w", filepath.Base(out), err)
+	}
+	return nil
 }

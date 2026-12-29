@@ -223,7 +223,7 @@ func (s *Server) handleMediaSubtitle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
-	serveCacheFile(w, r, vtt)
+	serveOpened(w, r, vtt)
 }
 
 func (s *Server) handleExternalURL(w http.ResponseWriter, r *http.Request) {

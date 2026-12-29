@@ -434,8 +434,9 @@ func (s *Server) handleShareZip(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleShareThumb(w http.ResponseWriter, r *http.Request) {
-	if _, p, ok := s.downloadShare(w, r); ok {
-		s.serveThumb(w, r, p)
+	if res, p, ok := s.downloadShare(w, r); ok {
+		// Making the thumbnail counts against the link's owner, not the visitor.
+		s.serveThumb(w, mediaOnBehalfOf(r, res.Share.OwnerID), p)
 	}
 }
 

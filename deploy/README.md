@@ -45,6 +45,12 @@ writable only by administrators. Offline installs also need `SHA256SUMS.sig`.
 Remove the obsolete `media.allow_unsandboxed` setting before upgrading.
 Production requires the platform sandbox. Only dev mode permits `sandbox = "none"`.
 
+A config that leaves out `media.memory_limit_mb` now gets 4096 MB per ffmpeg run
+(it used to mean no limit); `0` still turns the limit off, and the server says
+so in its log at startup. With `sandbox = "bwrap"` the sandbox's seccomp filter
+is required: the release binaries (amd64, arm64) have it, a binary built for
+another architecture does not start until `media.seccomp = false` is set.
+
 While the repository is private, the updaters need a read-only GitHub token
 (fine-grained, *Contents: read* on this repository). Docker hosts need
 `docker login ghcr.io` with a token that has `read:packages`.
@@ -219,6 +225,9 @@ docker compose exec filebrowser filebrowser user add admin -admin
   Docker's default seccomp profile plus `clone`/`unshare`/`mount`/`umount2`/
   `pivot_root`/`setns`; Docker's AppArmor profile forbids `mount`, hence
   `apparmor=unconfined`. Do not grant capabilities or `privileged` instead.
+- Each ffmpeg run is limited to `media.memory_limit_mb` (4096) of memory, so a
+  runaway one is stopped before the container reaches `mem_limit` (`FB_MEMORY`,
+  8g) and takes the server with it. Lower it together with `FB_MEMORY`.
 - On hosts that restrict unprivileged user namespaces (Ubuntu 23.10+), set
   `sysctl kernel.apparmor_restrict_unprivileged_userns=0`, or the server
   refuses to start with a media self-test error.
@@ -262,7 +271,8 @@ From an elevated PowerShell 7 prompt, in the extracted `deploy\windows`:
 - ffmpeg runs in an AppContainer without capabilities: no network, no access
   to files except the input (passed as a handle) and a per-job scratch folder,
   and inside a Job Object (memory and CPU limits, no child processes, killed
-  together with the server).
+  together with the server). Every run has a container of its own, and what it
+  leaves in the cache keeps no access for any container.
 - Update: `& 'C:\Program Files\filebrowser\update.ps1'` (same verification,
   database backup via pg_dump, health check and automatic rollback as on
   Linux; `-Check`, `-Rollback`, `-From DIR`). Schedule it with Task Scheduler

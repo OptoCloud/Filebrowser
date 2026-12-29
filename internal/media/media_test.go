@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -193,12 +194,15 @@ func TestPipelineWithFFmpeg(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(vtt); !bytes.Contains(b, []byte("WEBVTT")) || !bytes.Contains(b, []byte("Hello world")) {
+	b, _ := io.ReadAll(vtt)
+	vtt.Close()
+	if !bytes.Contains(b, []byte("WEBVTT")) || !bytes.Contains(b, []byte("Hello world")) {
 		t.Fatalf("vtt = %q", b)
 	}
-	if _, err := s.Subtitle(ctx, "subs.srt", -1); err != nil {
+	if vtt, err = s.Subtitle(ctx, "subs.srt", -1); err != nil {
 		t.Fatal(err)
 	}
+	vtt.Close()
 
 	thumb, err := s.Thumbnail(ctx, "movie.mkv")
 	if err != nil {
@@ -227,12 +231,9 @@ func TestPipelineWithFFmpeg(t *testing.T) {
 	}
 }
 
-func checkJPEG(t *testing.T, path string, w, h int) {
+// checkJPEG checks (and closes) an opened thumbnail.
+func checkJPEG(t *testing.T, f *os.File, w, h int) {
 	t.Helper()
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer f.Close()
 	cfg, err := jpeg.DecodeConfig(f)
 	if err != nil {

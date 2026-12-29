@@ -1,7 +1,8 @@
 // Package sandbox is the Windows counterpart of bubblewrap: a launcher mode
 // of the filebrowser binary that runs ffmpeg in an AppContainer (no network,
 // no file access beyond what is granted) inside a Job Object (memory and CPU
-// limits, no child processes, killed with the launcher).
+// limits, no child processes, killed with the launcher). Every run has an
+// AppContainer of its own, so one run cannot reach what another was granted.
 //
 // The media runner starts the current executable with EnvExec=1; MaybeRun,
 // called first thing in main (and in TestMain), then acts as the launcher.

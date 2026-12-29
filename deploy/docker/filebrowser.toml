@@ -26,3 +26,7 @@ trusted_ip_header = "CF-Connecting-IP"
 ffmpeg = "/usr/bin/ffmpeg"
 ffprobe = "/usr/bin/ffprobe"
 sandbox = "bwrap"
+# Per ffmpeg run. Without a limit of its own a runaway ffmpeg would share the
+# container's memory (mem_limit in compose.yml) with the server.
+memory_limit_mb = 4096
+cpu_seconds = 3600

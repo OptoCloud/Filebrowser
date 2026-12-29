@@ -1,10 +1,28 @@
 package media
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"testing"
 )
+
+// Where there is no filter the caller is told so, and gets no file to pass on
+// as if it were one.
+func TestSeccompPipe(t *testing.T) {
+	if f, err := seccompPipe(nil); f != nil || !errors.Is(err, errNoSeccomp) {
+		t.Fatalf("no filter: %v, %v", f, err)
+	}
+	f, err := seccompPipe([]byte("12345678"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	b := make([]byte, 16)
+	if n, _ := f.Read(b); string(b[:n]) != "12345678" {
+		t.Fatalf("pipe holds %q", b[:n])
+	}
+}
 
 // The filter lets an ordinary program run and fork, and refuses the calls
 // that make namespaces or need a socket.
@@ -19,9 +37,9 @@ func TestSeccompFilter(t *testing.T) {
 		var extra []*os.File
 		fd := -1
 		if filter {
-			f := seccompFile()
-			if f == nil {
-				t.Fatal("no filter file")
+			f, err := seccompFile()
+			if err != nil {
+				t.Fatal(err)
 			}
 			defer f.Close()
 			extra, fd = []*os.File{f}, 3

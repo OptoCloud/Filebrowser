@@ -2,6 +2,7 @@ package media
 
 import (
 	"encoding/binary"
+	"fmt"
 	"os"
 	"runtime"
 
@@ -112,20 +113,27 @@ func seccompFilter() []byte {
 var seccompProgram = seccompFilter()
 
 // seccompFile is the filter as a file to hand to bubblewrap, which reads it
-// to its end: a pipe that holds it. nil means no filter. The read end is
-// closed when the command it was made for is no longer referenced.
-func seccompFile() *os.File {
-	if seccompProgram == nil {
-		return nil
+// to its end: a pipe that holds it. The read end is closed when the command
+// it was made for is no longer referenced.
+func seccompFile() (*os.File, error) { return seccompPipe(seccompProgram) }
+
+// seccompPipe fails where there is no filter (errNoSeccomp) or no pipe to put
+// it in: the caller must then not run the sandbox as if it had one.
+func seccompPipe(program []byte) (*os.File, error) {
+	if program == nil {
+		return nil, errNoSeccomp
 	}
 	r, w, err := os.Pipe()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("seccomp filter: %w", err)
 	}
-	_, werr := w.Write(seccompProgram) // far below a pipe's capacity
-	if cerr := w.Close(); werr != nil || cerr != nil {
+	_, err = w.Write(program) // far below a pipe's capacity
+	if cerr := w.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		_ = r.Close()
-		return nil
+		return nil, fmt.Errorf("seccomp filter: %w", err)
 	}
-	return r
+	return r, nil
 }

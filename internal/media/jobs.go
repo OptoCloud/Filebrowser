@@ -191,12 +191,11 @@ func (s *Service) runJob(j *Job, in *Input, fi fs.FileInfo, probe *Probe, spec v
 	if err != nil {
 		return err
 	}
+	name := cacheName("media", j.key, ".mp4")
 	old, err := s.store.PutMediaCache(ctx, &store.MediaCacheEntry{
 		SourcePath: j.Path, SourceSize: fi.Size(), SourceMtime: fi.ModTime().UnixNano(), Variant: j.Variant,
-		CachePath: out, Bytes: st.Size(), LastUsedAt: time.Now(),
+		CachePath: name, Bytes: st.Size(), LastUsedAt: time.Now(),
 	})
-	if old != "" {
-		_ = os.Remove(old)
-	}
+	s.removeStored(old, "media", ".mp4", name)
 	return err
 }

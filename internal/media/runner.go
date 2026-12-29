@@ -10,40 +10,194 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 
 	"filebrowser/internal/config"
+	"filebrowser/internal/httpx"
 	"filebrowser/internal/sandbox"
 )
 
 var ErrBusy = errors.New("too many media jobs")
+
+const (
+	// lightSlots is the number of short tasks (probe, thumbnails, subtitles)
+	// that run at once.
+	lightSlots = 4
+	// lightPerRequester is how many of them one requester may hold. A task
+	// can keep its slot for minutes (a slow probe, the subtitles of a large
+	// file), so without this one user could hold them all and stall everyone
+	// else's.
+	lightPerRequester = 2
+)
 
 // Runner executes media tools with resource limits and concurrency caps.
 type Runner struct {
 	cfg    config.Media
 	self   string // this executable, for the AppContainer launcher
 	global chan struct{}
-	// light bounds short tasks (probe, thumbnails, subtitles), which do not
-	// count against the per-user job limit.
-	light chan struct{}
+	// light bounds short tasks, which do not count against the per-user job
+	// limit; lightBy holds each requester's own share of it.
+	light   chan struct{}
+	lightBy map[string]*lightShare
+	// seccomp makes the sandbox's system call filter (seccompFile).
+	seccomp func() (*os.File, error)
 
 	mu      sync.Mutex
 	perUser map[int64]int
 }
 
-func NewRunner(cfg config.Media) *Runner {
-	self, _ := os.Executable()
-	return &Runner{cfg: cfg, self: self, global: make(chan struct{}, max(cfg.MaxJobs, 1)), light: make(chan struct{}, 4), perUser: map[int64]int{}}
+// lightShare is one requester's part of the light pool. Guarded by Runner.mu,
+// except for the channel operations.
+type lightShare struct {
+	slots chan struct{}
+	users int // tasks holding or waiting for a slot
 }
 
-// AcquireLight reserves a slot for a short task.
+func NewRunner(cfg config.Media) *Runner {
+	self, _ := os.Executable()
+	return &Runner{cfg: cfg, self: self, global: make(chan struct{}, max(cfg.MaxJobs, 1)),
+		light: make(chan struct{}, lightSlots), lightBy: map[string]*lightShare{}, seccomp: seccompFile,
+		perUser: map[int64]int{}}
+}
+
+type behalfKey struct{}
+
+// OnBehalfOf marks the media work of ctx as done for the user userID, who is
+// not the one asking: a share link's visitors are served on its owner's
+// account. Counted by their own address instead, the owner could hold a
+// second share of the light pool through a link to their own files.
+func OnBehalfOf(ctx context.Context, userID int64) context.Context {
+	return context.WithValue(ctx, behalfKey{}, userID)
+}
+
+// requester names who a request's light tasks are counted against: the user
+// it is served on behalf of (OnBehalfOf), else the signed-in user (or the
+// user an API token belongs to), else the client's address. Work with none
+// of these shares one name.
+func requester(ctx context.Context) string {
+	if id, ok := ctx.Value(behalfKey{}).(int64); ok {
+		return "user:" + strconv.FormatInt(id, 10)
+	}
+	if id := httpx.IdentityFrom(ctx); id != nil && id.User != nil {
+		return "user:" + strconv.FormatInt(id.User.ID, 10)
+	}
+	if addr := httpx.LimitKey(ctx); addr != "" {
+		return "addr:" + addr
+	}
+	return ""
+}
+
+// AcquireLight reserves a slot for a short task on behalf of ctx's requester.
+// It waits first for one of the requester's own slots, then for one of the
+// pool's, so that a requester's further tasks queue behind its own and never
+// take more than lightPerRequester of the pool from everyone else.
 func (r *Runner) AcquireLight(ctx context.Context) (func(), error) {
+	who := requester(ctx)
+	r.mu.Lock()
+	share := r.lightBy[who]
+	if share == nil {
+		share = &lightShare{slots: make(chan struct{}, lightPerRequester)}
+		r.lightBy[who] = share
+	}
+	share.users++
+	r.mu.Unlock()
+	leave := func() {
+		r.mu.Lock()
+		if share.users--; share.users == 0 {
+			delete(r.lightBy, who)
+		}
+		r.mu.Unlock()
+	}
+	select {
+	case share.slots <- struct{}{}:
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
+	}
 	select {
 	case r.light <- struct{}{}:
-		return func() { <-r.light }, nil
+		return func() { <-r.light; <-share.slots; leave() }, nil
 	case <-ctx.Done():
+		<-share.slots
+		leave()
 		return nil, ctx.Err()
+	}
+}
+
+// turns is a semaphore whose slots go to the waiting requesters in turn, not
+// in order of arrival. It is for tasks that are over in seconds: a requester
+// with nobody else waiting gets every slot, and one with a long queue of its
+// own delays another's next task by one of its tasks, not by all of them.
+type turns struct {
+	mu   sync.Mutex
+	free int
+	// waiting holds each requester's waiting tasks, oldest first; ring the
+	// requesters that have any, the next to be served first. Nobody waits
+	// while a slot is free.
+	waiting map[string][]chan struct{}
+	ring    []string
+}
+
+func newTurns(slots int) *turns {
+	return &turns{free: slots, waiting: map[string][]chan struct{}{}}
+}
+
+// acquire reserves a slot on behalf of ctx's requester.
+func (t *turns) acquire(ctx context.Context) (func(), error) {
+	who := requester(ctx)
+	t.mu.Lock()
+	if t.free > 0 {
+		t.free--
+		t.mu.Unlock()
+		return t.release, nil
+	}
+	granted := make(chan struct{})
+	if len(t.waiting[who]) == 0 {
+		t.ring = append(t.ring, who)
+	}
+	t.waiting[who] = append(t.waiting[who], granted)
+	t.mu.Unlock()
+	select {
+	case <-granted:
+		return t.release, nil
+	case <-ctx.Done():
+	}
+	t.mu.Lock()
+	queue := t.waiting[who]
+	i := slices.Index(queue, granted)
+	if i < 0 {
+		// Granted just now: the slot goes on to the next in line.
+		t.mu.Unlock()
+		t.release()
+		return nil, ctx.Err()
+	}
+	if queue = slices.Delete(queue, i, i+1); len(queue) == 0 {
+		delete(t.waiting, who)
+		t.ring = slices.DeleteFunc(t.ring, func(name string) bool { return name == who })
+	} else {
+		t.waiting[who] = queue
+	}
+	t.mu.Unlock()
+	return nil, ctx.Err()
+}
+
+func (t *turns) release() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.ring) == 0 {
+		t.free++
+		return
+	}
+	who := t.ring[0]
+	queue := t.waiting[who]
+	close(queue[0])
+	if t.ring = t.ring[1:]; len(queue) == 1 {
+		delete(t.waiting, who)
+	} else {
+		t.waiting[who] = queue[1:]
+		t.ring = append(t.ring, who) // to the back: the others come first
 	}
 }
 
@@ -82,7 +236,8 @@ type Input struct {
 }
 
 // Command builds a sandboxed command. writeDir (may be "") is the only
-// writable directory besides a private /tmp.
+// writable directory besides a private /tmp. A command whose sandbox cannot
+// be set up as configured is returned with Err set, so it fails when started.
 func (r *Runner) Command(ctx context.Context, tool string, in *Input, writeDir string, args func(input string) []string) *exec.Cmd {
 	bin := r.cfg.FFmpeg
 	if tool == "ffprobe" {
@@ -96,13 +251,21 @@ func (r *Runner) Command(ctx context.Context, tool string, in *Input, writeDir s
 	}
 	var argv []string
 	argv = append(argv, r.cfg.Wrapper...)
+	var refused error
 	switch r.cfg.Sandbox {
 	case "bwrap":
 		seccomp := -1
-		if f := seccompFile(); f != nil {
-			// Inherited files are numbered from 3, in order.
-			seccomp = 3 + len(extra)
-			extra = append(extra, f)
+		if r.cfg.Seccomp {
+			// The filter is part of the sandbox: where it cannot be had (no
+			// filter for this architecture, no descriptor left for its pipe)
+			// the tool is not run, instead of run with one layer missing.
+			if f, err := r.seccomp(); err != nil {
+				refused = fmt.Errorf("media sandbox: %w", err)
+			} else {
+				// Inherited files are numbered from 3, in order.
+				seccomp = 3 + len(extra)
+				extra = append(extra, f)
+			}
 		}
 		argv = append(argv, bwrapArgs(bin, writeDir, seccomp)...)
 	case "appcontainer":
@@ -126,6 +289,9 @@ func (r *Runner) Command(ctx context.Context, tool string, in *Input, writeDir s
 	argv = append(argv, bin)
 	argv = append(argv, args(inputArg)...)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) // #nosec G204 -- binaries come from config; user files are passed as fds/clean paths
+	if refused != nil {
+		cmd.Err = refused // Start, Run and Output return it without starting anything
+	}
 	cmd.ExtraFiles = extra
 	if stdin != nil {
 		cmd.Stdin = stdin
@@ -142,6 +308,9 @@ func (r *Runner) Command(ctx context.Context, tool string, in *Input, writeDir s
 	setProcAttrs(cmd)
 	return cmd
 }
+
+// errNoSeccomp reports that there is no system call filter for this platform.
+var errNoSeccomp = fmt.Errorf("no seccomp filter for %s/%s (media.seccomp = false runs bubblewrap without one)", runtime.GOOS, runtime.GOARCH)
 
 // bwrapArgs is the bubblewrap command line up to the tool's own. seccomp is
 // the descriptor of the system call filter to load (see seccompFilter), or

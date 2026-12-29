@@ -4,4 +4,4 @@ package media
 
 import "os"
 
-func seccompFile() *os.File { return nil }
+func seccompFile() (*os.File, error) { return nil, errNoSeccomp }

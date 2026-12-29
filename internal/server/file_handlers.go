@@ -214,7 +214,13 @@ func (s *Server) serveThumb(w http.ResponseWriter, r *http.Request, p string) {
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "private, max-age=86400")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	serveCacheFile(w, r, tp)
+	serveOpened(w, r, tp)
+}
+
+// mediaOnBehalfOf is r with its media work counted against the user userID
+// (see media.OnBehalfOf).
+func mediaOnBehalfOf(r *http.Request, userID int64) *http.Request {
+	return r.WithContext(media.OnBehalfOf(r.Context(), userID))
 }
 
 func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
