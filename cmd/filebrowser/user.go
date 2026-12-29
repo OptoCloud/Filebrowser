@@ -133,6 +133,9 @@ func printRevoked(u *store.User, rv store.Revoke, r *store.Revoked, flags bool) 
 	}
 	if rv.Shares {
 		parts = append(parts, plural(r.Shares, "share link"))
+	} else if r.Shares > 0 {
+		// Not asked for: the links made with the API tokens end with them.
+		parts = append(parts, plural(r.Shares, "share link")+" made with an API token")
 	}
 	if rv.Webhooks {
 		parts = append(parts, plural(r.Webhooks, "webhook"))

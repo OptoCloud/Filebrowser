@@ -342,8 +342,13 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 		return
 	}
 	row := &store.WebAuthnCredential{ID: cred.ID, UserID: id.User.ID, Name: req.Name, Credential: raw, Passkey: auth.IsPasskey(cred)}
-	if err := s.store.AddWebAuthnCredential(ctx, row); errors.Is(err, store.ErrConflict) {
+	// Stored only if this session still stands (see store.bySession): a key
+	// must not be added to an account after it was taken back from the
+	// session that registers it.
+	if err := s.store.AddWebAuthnCredentialBy(ctx, id.Session.IDHash, row); errors.Is(err, store.ErrConflict) {
 		httpx.Error(w, http.StatusConflict, "this key is already registered")
+		return
+	} else if sessionEnded(w, err) {
 		return
 	} else if err != nil {
 		httpx.InternalError(w, r, err)

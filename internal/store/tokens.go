@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // APIToken is a credential for scripts and other software (see migration
@@ -25,12 +27,28 @@ type APIToken struct {
 
 const tokenCols = `id, user_id, name, token_hash, hint, paths, caps, allowed_ips, created_at, expires_at, last_used_at, last_used_ip, revoked_at` // #nosec G101 -- column names
 
-func (s *Store) CreateAPIToken(ctx context.Context, t *APIToken) error {
-	return s.pool.QueryRow(ctx, `INSERT INTO api_tokens (user_id, name, token_hash, hint, paths, caps, allowed_ips, expires_at)
+func insertAPIToken(ctx context.Context, q querier, t *APIToken) error {
+	return q.QueryRow(ctx, `INSERT INTO api_tokens (user_id, name, token_hash, hint, paths, caps, allowed_ips, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id, created_at`,
 		t.UserID, t.Name, t.TokenHash, t.Hint, append([]string{}, t.Paths...), append([]string{}, t.Caps...),
 		append([]string{}, t.AllowedIPs...), t.ExpiresAt,
 	).Scan(&t.ID, &t.CreatedAt)
+}
+
+// CreateAPIToken stores a token as it is, whoever asks. The server makes the
+// tokens its users ask for with CreateAPITokenBy.
+func (s *Store) CreateAPIToken(ctx context.Context, t *APIToken) error {
+	return insertAPIToken(ctx, s.pool, t)
+}
+
+// CreateAPITokenBy stores the token that a session of its user asked for. It
+// returns ErrSessionEnded, and stores nothing, if the session has ended
+// since: a request that was under way while access to the account was taken
+// back must not leave a token behind (see bySession).
+func (s *Store) CreateAPITokenBy(ctx context.Context, session []byte, t *APIToken) error {
+	return s.bySession(ctx, t.UserID, session, lockShare, func(tx pgx.Tx) error {
+		return insertAPIToken(ctx, tx, t)
+	})
 }
 
 func (s *Store) APITokenByHash(ctx context.Context, hash []byte) (*APIToken, error) {

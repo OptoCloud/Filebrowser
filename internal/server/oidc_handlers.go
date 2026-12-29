@@ -63,14 +63,18 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	if ident.LinkUserID > 0 {
 		// The session that asked for the link must still stand: logging out,
 		// revoking it or disabling the user while the provider's page was
-		// open cancels the link.
-		if !s.linkSessionValid(ctx, ident) {
+		// open cancels the link. The store asks once more as it links, so a
+		// recovery that comes in between the two is not followed by a new
+		// identity on the account.
+		err := store.ErrSessionEnded
+		if s.linkSessionValid(ctx, ident) {
+			err = s.store.LinkOIDCBy(ctx, ident.LinkUserID, ident.LinkSession, ident.Issuer, ident.Subject)
+		}
+		if errors.Is(err, store.ErrSessionEnded) {
 			s.oidcDenied(ctx, &ident.LinkUserID, target, map[string]any{"reason": "link session ended"})
 			s.loginRedirect(w, r, "oidc_failed")
 			return
-		}
-		err := s.store.LinkOIDC(ctx, ident.LinkUserID, ident.Issuer, ident.Subject)
-		if errors.Is(err, store.ErrConflict) {
+		} else if errors.Is(err, store.ErrConflict) {
 			http.Redirect(w, r, "/settings?error=oidc_already_linked", http.StatusFound)
 			return
 		} else if err != nil {

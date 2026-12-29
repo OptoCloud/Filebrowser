@@ -148,8 +148,14 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		httpx.InternalError(w, r, err)
 		return
 	}
-	rev, err := s.store.Recover(ctx, id.User.ID, store.Recovery{Password: &hash, Revoke: selfRecovery(req.UnlinkOIDC)}, time.Now())
-	if err != nil {
+	// Only if this session still stands: the account may have been taken
+	// back since the request was let in (the checks above take a while), and
+	// then the password that was set there is not replaced by this one.
+	rev, err := s.store.Recover(ctx, id.User.ID, store.Recovery{Password: &hash, Revoke: selfRecovery(req.UnlinkOIDC),
+		BySession: id.Session.IDHash}, time.Now())
+	if sessionEnded(w, err) {
+		return
+	} else if err != nil {
 		httpx.InternalError(w, r, err)
 		return
 	}

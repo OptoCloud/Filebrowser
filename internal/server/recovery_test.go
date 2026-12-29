@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"filebrowser/internal/auth"
+	"filebrowser/internal/files"
+	"filebrowser/internal/httpx"
 	"filebrowser/internal/store"
 )
 
@@ -313,6 +316,160 @@ func TestRecoveryRevokesTokens(t *testing.T) {
 	expect(t, list(tok), 200)
 }
 
+// The links made with an API token go with the token when the account is
+// taken back: they are said to have ended, not to be left in place, are
+// listed as revoked, and their names are their owner's to use again.
+func TestRecoveryRevokesTokenShares(t *testing.T) {
+	h := newHarness(t)
+	u := h.user("kit", "user", store.Grant{Path: "kit", Permission: "write"})
+	write(t, h.root, "kit/a.txt", "a")
+	c := h.sessionBy(u, time.Minute, "password")
+	raw, tk := h.apiToken(u, 0, []string{"kit"}, capShare)
+	named := map[string]any{"path": "kit/a.txt", "slug": "press-kit"}
+	link := shareLink(t, h.bearer(raw).do("POST", "/api/shares", named))
+	own := shareLink(t, c.do("POST", "/api/shares", map[string]any{"path": "kit/a.txt"}))
+	for _, l := range []string{link, own} {
+		expect(t, h.share().do("GET", l+"/api/info", nil), 200)
+	}
+	// The name is on a link that works.
+	expect(t, c.do("POST", "/api/shares", named), 400)
+
+	rev := revoked(t, c.do("POST", "/api/me/password", map[string]any{"current": testPassword, "new": "another long password"}))
+	if rev["tokens"] != float64(1) || rev["shares"] != float64(1) || rev["shares_left"] != float64(1) {
+		t.Fatalf("revoked = %v, want the token and its link, and the session's link left", rev)
+	}
+	if got := h.lastAudit("auth.password_changed")["revoked"].(map[string]any); got["shares"] != float64(1) || got["shares_left"] != float64(1) {
+		t.Fatalf("audit = %v", got)
+	}
+	expect(t, h.share().do("GET", link+"/api/info", nil), 404)
+	expect(t, h.share().do("GET", own+"/api/info", nil), 200)
+	for _, sh := range decode[[]map[string]any](t, c.do("GET", "/api/shares", nil)) {
+		if byToken := sh["token_id"] == float64(tk.ID); byToken != (sh["revoked_at"] != nil) {
+			t.Errorf("share made with the token: %v, revoked: %v", byToken, sh["revoked_at"])
+		}
+	}
+	// The name is free for its owner at once, without the dead link having
+	// to be found and revoked by hand.
+	expect(t, h.share().do("GET", shareLink(t, c.do("POST", "/api/shares", named))+"/api/info", nil), 200)
+
+	// "Log out everywhere" does the same.
+	raw, _ = h.apiToken(u, 0, []string{"kit"}, capShare)
+	again := map[string]any{"path": "kit/a.txt", "slug": "press-kit-2"}
+	expect(t, h.bearer(raw).do("POST", "/api/shares", again), 200)
+	rev = revoked(t, c.do("POST", "/api/auth/logout-all", struct{}{}))
+	if rev["tokens"] != float64(1) || rev["shares"] != float64(1) || rev["shares_left"] != float64(2) {
+		t.Fatalf("revoked = %v, want the token and its link, and the two of the sessions left", rev)
+	}
+	expect(t, h.sessionBy(u, time.Minute, "password").do("POST", "/api/shares", again), 200)
+}
+
+// under serves a request with handler as one that was let in as id and is
+// only now being served: what happened to the account since is not in id.
+func (h *harness) under(id *httpx.Identity, handler http.HandlerFunc, body any) *httptest.ResponseRecorder {
+	h.t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler(rec, req.WithContext(httpx.WithIdentity(req.Context(), id)))
+	return rec
+}
+
+// identityOf is what the gate makes of the session of c: the session and its
+// user as they are now.
+func (h *harness) identityOf(c *client) *httpx.Identity {
+	h.t.Helper()
+	ctx := context.Background()
+	sess, err := h.store.SessionByHash(ctx, h.srv.keys.HashToken(c.cookies["fb_session"].Value))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	u, err := h.store.UserByID(ctx, sess.UserID)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	access, err := files.AccessFor(ctx, h.store, u)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return &httpx.Identity{User: u, Session: sess, Access: access}
+}
+
+// A request that was let in before the account was taken back, and gets to
+// storing what it was asked for only afterwards, stores nothing: no API
+// token, invite, second factor or password is left on the account by a
+// session that the recovery ended. (The store is tried at the moment itself
+// in store.TestSessionWriteBehindRecoveryIsRefused.)
+func TestRequestUnderWayDuringRecoveryLeavesNothing(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	u := h.user("lou", "admin")
+	c := h.sessionBy(u, time.Minute, "password")
+	setup := c.do("POST", "/api/auth/totp/setup", struct{}{})
+	expect(t, setup, 200)
+	secret, err := base32Decode(decode[map[string]string](t, setup)["secret"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := h.identityOf(c)
+	if len(id.User.TOTPPending) == 0 {
+		t.Fatal("no secret is pending")
+	}
+	calls := []struct {
+		name    string
+		handler http.HandlerFunc
+		body    any
+	}{
+		{"API token", h.srv.handleCreateToken, map[string]any{"name": "script", "paths": []string{""}, "caps": []string{"read"}}},
+		{"invite", h.srv.handleAdminCreateInvite, map[string]any{"role": "admin"}},
+		{"authenticator app", h.srv.handleTOTPEnable, map[string]string{"code": auth.TOTPCode(secret, time.Now())}},
+		// With the password the request was let in under, which it knows.
+		{"password", h.srv.handleChangePassword, map[string]string{"current": testPassword, "new": "chosen by the intruder"}},
+		{"log out everywhere", h.srv.handleLogoutAll, map[string]bool{"unlink_oidc": false}},
+	}
+
+	// Elsewhere: a new password, here from the command line.
+	hash := mustHash(t, "set by the owner")
+	if _, err := h.store.Recover(ctx, u.ID, store.Recovery{Password: &hash, Revoke: store.RevokeAccess}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	owner := h.sessionBy(u, time.Minute, "password")
+	for _, call := range calls {
+		// Answered as the next request on that session will be.
+		expectCode(t, h.under(id, call.handler, call.body), 401, "unauthenticated")
+	}
+	if toks, err := h.store.APITokens(ctx, u.ID); err != nil || len(toks) != 0 {
+		t.Fatalf("API tokens made after the recovery: %v %v", toks, err)
+	}
+	if invs, err := h.store.Invites(ctx); err != nil || len(invs) != 0 {
+		t.Fatalf("invites made after the recovery: %v %v", invs, err)
+	}
+	got, err := h.store.UserByID(ctx, u.ID)
+	if err != nil || got.TOTPEnabled() {
+		t.Fatalf("a second factor from before the recovery was enabled after it: %v", err)
+	}
+	if !auth.VerifyPassword(got.PasswordHash, "set by the owner") {
+		t.Fatal("the password set by the recovery was replaced by a request from before it")
+	}
+	// The session started after the recovery was not ended from before it.
+	expect(t, owner.do("GET", "/api/me", nil), 200)
+	for _, action := range []string{"token.created", "admin.invite_create", "auth.totp_enabled", "auth.password_changed", "auth.logout_all"} {
+		if list, err := h.store.Audit(ctx, store.AuditQuery{Action: action, Limit: 1}); err != nil || len(list) != 0 {
+			t.Fatalf("%s was recorded for what was not stored: %v", action, err)
+		}
+	}
+
+	// A session that stands is served as before.
+	c = h.sessionBy(u, time.Minute, "password")
+	id = h.identityOf(c)
+	for _, call := range calls[:2] {
+		expect(t, h.under(id, call.handler, call.body), 200)
+	}
+}
+
 // Finding 3: a login that got as far as the second factor with the old
 // password cannot be completed after a recovery, wherever that was done from.
 func TestRecoveryVoidsPendingLogins(t *testing.T) {
@@ -557,25 +714,69 @@ func TestRemovingSignInMethodNeedsFreshLogin(t *testing.T) {
 	expect(t, fresh.do("GET", "/api/me", nil), 200)
 }
 
+// Finding 5: "log out everywhere" is for a session of any age, but not its
+// option to unlink the single sign-on accounts, which takes sign-in methods
+// away like the unlinking of one.
+func TestLogoutAllUnlinkNeedsFreshLogin(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	u := h.user("flo", "user", store.Grant{Path: "flo", Permission: "read"})
+	if err := h.store.LinkOIDC(ctx, u.ID, "https://idp", "x"); err != nil {
+		t.Fatal(err)
+	}
+	stale := h.sessionBy(u, time.Hour, "password")
+	expectCode(t, stale.do("POST", "/api/auth/logout-all", map[string]any{"unlink_oidc": true}), 401, "reauth_required")
+	if h.identities(u) != 1 {
+		t.Fatal("an old session unlinked the single sign-on account")
+	}
+	// Nothing else happened either: the session and its user's others stand.
+	other := h.sessionBy(u, time.Minute, "password")
+	expect(t, stale.do("GET", "/api/me", nil), 200)
+	expect(t, other.do("GET", "/api/me", nil), 200)
+
+	// Without the option it logs out everywhere and leaves the identity.
+	expect(t, stale.do("POST", "/api/auth/logout-all", map[string]any{"unlink_oidc": false}), 200)
+	expect(t, stale.do("GET", "/api/me", nil), 401)
+	expect(t, other.do("GET", "/api/me", nil), 401)
+	if h.identities(u) != 1 {
+		t.Fatal("a bare log out everywhere unlinked the single sign-on account")
+	}
+	// A recent login may unlink.
+	fresh := h.sessionBy(u, time.Minute, "password")
+	if rev := revoked(t, fresh.do("POST", "/api/auth/logout-all", map[string]any{"unlink_oidc": true})); rev["oidc_identities"] != float64(1) || h.identities(u) != 0 {
+		t.Fatalf("revoked = %v, identities = %d", rev, h.identities(u))
+	}
+}
+
 // Finding 6: an administrator's session of any age must not leave behind an
-// administrator, an account with a known password or an invite.
+// administrator, an account with a known password or an invite; nor an
+// existing account made into as much, by enabling it, exempting it from the
+// second factor or giving it more access.
 func TestAdminCredentialsNeedFreshLogin(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	admin := h.user("root", "admin")
 	u := h.user("fay", "user", store.Grant{Path: "fay", Permission: "read"})
+	// w is an account whose password someone else may know, and idle one
+	// that was disabled for that reason.
+	w := h.user("wes", "user", store.Grant{Path: "wes", Permission: "read"})
+	idle := h.user("idle", "user", store.Grant{Path: "idle", Permission: "read"})
 	off, err := h.store.CreateUser(ctx, "gone", mustHash(t, testPassword), "admin", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	disabled := true
-	if err := h.store.UpdateUser(ctx, off.ID, store.UserUpdate{Disabled: &disabled}); err != nil {
-		t.Fatal(err)
+	for _, id := range []int64{off.ID, idle.ID} {
+		if err := h.store.UpdateUser(ctx, id, store.UserUpdate{Disabled: &disabled}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	type call struct {
 		method, path string
 		body         any
 	}
+	grant := func(path, perm string) map[string]string { return map[string]string{"path": path, "permission": perm} }
+	grants := "/api/admin/users/" + itoa(w.ID) + "/grants"
 	calls := []call{
 		{"POST", "/api/admin/invites", map[string]any{"role": "admin"}},
 		{"POST", "/api/admin/invites", map[string]any{"role": "user", "grant_path": "/", "grant_perm": "write"}},
@@ -583,6 +784,12 @@ func TestAdminCredentialsNeedFreshLogin(t *testing.T) {
 		{"POST", "/api/admin/users", map[string]any{"username": "newuser", "password": "chosen by the admin", "role": "user"}},
 		{"PATCH", "/api/admin/users/" + itoa(u.ID), map[string]any{"role": "admin"}},
 		{"PATCH", "/api/admin/users/" + itoa(off.ID), map[string]any{"disabled": false}},
+		// An account that is not an administrator, made to give as much.
+		{"PATCH", "/api/admin/users/" + itoa(idle.ID), map[string]any{"disabled": false}},
+		{"PATCH", "/api/admin/users/" + itoa(w.ID), map[string]any{"mfa_exempt": true}},
+		{"PUT", grants, []map[string]string{grant("wes", "write")}},                          // read raised to write
+		{"PUT", grants, []map[string]string{grant("wes", "write"), grant("shared", "read")}}, // one more path
+		{"PUT", grants, []map[string]string{grant("/", "write")}},                            // everything
 	}
 	stale := h.sessionBy(admin, time.Hour, "password")
 	for _, c := range calls {
@@ -597,14 +804,81 @@ func TestAdminCredentialsNeedFreshLogin(t *testing.T) {
 	if n, _ := h.store.CountAdmins(ctx); n != 1 {
 		t.Fatalf("admins = %d", n)
 	}
+	wGrants := func() []store.Grant {
+		t.Helper()
+		gs, err := h.store.Grants(ctx, w.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return gs
+	}
+	if gs := wGrants(); len(gs) != 1 || gs[0] != (store.Grant{Path: "wes", Permission: "read"}) {
+		t.Fatalf("grants changed from an old session: %v", gs)
+	}
+	if got, _ := h.store.UserByID(ctx, w.ID); got.MFAExempt {
+		t.Fatal("exempted from an old session")
+	}
+	if got, _ := h.store.UserByID(ctx, idle.ID); !got.Disabled {
+		t.Fatal("enabled from an old session")
+	}
 	// What makes no credential and no administrator is not held back.
 	expect(t, stale.do("POST", "/api/admin/users", map[string]any{"username": "nologin", "role": "user"}), 200)
 	expect(t, stale.do("PATCH", "/api/admin/users/"+itoa(u.ID), map[string]any{"role": "user", "quota_bytes": 5, "disabled": false}), 200)
 	expect(t, stale.do("PATCH", "/api/admin/users/"+itoa(admin.ID), map[string]any{"role": "admin", "quota_bytes": 0, "disabled": false}), 200)
+	// Nor are grants that stay as they are, or what leaves an account as it is.
+	expect(t, stale.do("PUT", grants, []map[string]string{grant("wes", "read")}), 200)
+	expect(t, stale.do("PATCH", "/api/admin/users/"+itoa(w.ID), map[string]any{"mfa_exempt": false, "disabled": false}), 200)
 
 	fresh := h.sessionBy(admin, time.Minute, "password")
 	for _, c := range calls {
 		expect(t, fresh.do(c.method, c.path, c.body), 200)
+	}
+	if got, _ := h.store.UserByID(ctx, w.ID); !got.MFAExempt {
+		t.Fatal("a recent login did not exempt the account")
+	}
+
+	// Taking away is for any session: narrower grants, less than write, no
+	// exemption, a disabled account.
+	for _, to := range [][]map[string]string{
+		{grant("wes", "write"), grant("shared/docs", "read")},
+		{grant("wes/sub", "read")},
+		{},
+	} {
+		expect(t, stale.do("PUT", grants, to), 200)
+		if gs := wGrants(); len(gs) != len(to) {
+			t.Fatalf("grants = %v, want %v", gs, to)
+		}
+	}
+	expect(t, stale.do("PATCH", "/api/admin/users/"+itoa(w.ID), map[string]any{"mfa_exempt": false}), 200)
+	expect(t, stale.do("PATCH", "/api/admin/users/"+itoa(idle.ID), map[string]any{"disabled": true}), 200)
+	// And giving back what was taken is giving again.
+	expectCode(t, stale.do("PUT", grants, []map[string]string{grant("wes/sub", "read")}), 401, "reauth_required")
+}
+
+func TestGrantsWiden(t *testing.T) {
+	g := func(path, perm string) store.Grant { return store.Grant{Path: path, Permission: perm} }
+	for _, c := range []struct {
+		name          string
+		before, after []store.Grant
+		want          bool
+	}{
+		{"the same", []store.Grant{g("a", "read")}, []store.Grant{g("a", "read")}, false},
+		{"none left", []store.Grant{g("a", "write")}, nil, false},
+		{"a folder of it", []store.Grant{g("a", "write")}, []store.Grant{g("a/b", "write"), g("a/c", "read")}, false},
+		{"write to read", []store.Grant{g("a", "write")}, []store.Grant{g("a", "read")}, false},
+		{"within everything", []store.Grant{g("", "read")}, []store.Grant{g("a", "read")}, false},
+		{"covered by another grant", []store.Grant{g("a", "read"), g("", "write")}, []store.Grant{g("a", "write")}, false},
+		{"the first grant", nil, []store.Grant{g("a", "read")}, true},
+		{"read to write", []store.Grant{g("a", "read")}, []store.Grant{g("a", "write")}, true},
+		{"write below read", []store.Grant{g("a", "read")}, []store.Grant{g("a/b", "write")}, true},
+		{"another path", []store.Grant{g("a", "write")}, []store.Grant{g("a", "write"), g("b", "read")}, true},
+		{"the folder above", []store.Grant{g("a/b", "write")}, []store.Grant{g("a", "read")}, true},
+		{"a name it starts with", []store.Grant{g("a", "write")}, []store.Grant{g("ab", "read")}, true},
+		{"everything", []store.Grant{g("a", "write")}, []store.Grant{g("", "write")}, true},
+	} {
+		if got := grantsWiden(c.before, c.after); got != c.want {
+			t.Errorf("%s: grantsWiden(%v, %v) = %v", c.name, c.before, c.after, got)
+		}
 	}
 }
 
@@ -698,6 +972,8 @@ func TestDisableRevokesTokens(t *testing.T) {
 	if rev := revoked(t, rec); rev["tokens"] != float64(1) || rev["sessions"] != float64(1) {
 		t.Fatalf("revoked = %v", rev)
 	}
+	// Enabling takes a recent login, which disabling does not.
+	a = h.sessionBy(admin, time.Minute, "password")
 	expect(t, a.do("PATCH", "/api/admin/users/"+itoa(u.ID), map[string]any{"disabled": false}), 200)
 	expectCode(t, h.tokenClient(tok).do("GET", "/api/files?path=hal", nil), 401, "invalid_token")
 }

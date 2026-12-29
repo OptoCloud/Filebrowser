@@ -33,6 +33,12 @@ describe('describeRevoked', () => {
     );
   });
 
+  it('tells the links that went with the API tokens from those left', () => {
+    expect(describeRevoked({ ...none, sessions: 1, tokens: 1, shares: 2, shares_left: 1 }, 1)).toBe(
+      'Ended: 1 API token and 2 share links. Still in place: 1 share link.'
+    );
+  });
+
   it('leaves out the session that was replaced', () => {
     expect(describeRevoked({ ...none, sessions: 2 })).toBe('Ended: 2 sessions.');
     expect(describeRevoked({ ...none, sessions: 2 }, 1)).toBe('Ended: 1 other session.');

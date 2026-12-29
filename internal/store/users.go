@@ -152,10 +152,25 @@ func (s *Store) SetTOTPPending(ctx context.Context, id int64, enc []byte) error 
 	return affected(s.pool.Exec(ctx, `UPDATE users SET totp_pending = $2 WHERE id = $1`, id, enc))
 }
 
-// EnableTOTP promotes the pending secret. lastStep records the code used to confirm.
+// EnableTOTP makes enc the user's TOTP secret as it is, whoever asks. lastStep
+// records the code used to confirm. The server enables the secret that a user
+// confirmed with EnableTOTPBy.
 func (s *Store) EnableTOTP(ctx context.Context, id int64, enc []byte, lastStep int64) error {
 	return affected(s.pool.Exec(ctx,
 		`UPDATE users SET totp_secret = $2, totp_pending = NULL, totp_last_step = $3 WHERE id = $1`, id, enc, lastStep))
+}
+
+// EnableTOTPBy promotes the pending secret enc, which a session of the user
+// has confirmed with a code. It changes nothing and returns ErrSessionEnded
+// if the session has ended since (see bySession), or ErrNotFound if enc is no
+// longer the secret that is pending. A recovery clears the pending secret: one
+// that was set up before it must not become the account's second factor
+// after it.
+func (s *Store) EnableTOTPBy(ctx context.Context, id int64, session, enc []byte, lastStep int64) error {
+	return s.bySession(ctx, id, session, lockUpdate, func(tx pgx.Tx) error {
+		return affected(tx.Exec(ctx, `UPDATE users SET totp_secret = $2, totp_pending = NULL, totp_last_step = $3
+			WHERE id = $1 AND totp_pending = $2`, id, enc, lastStep))
+	})
 }
 
 // DisableTOTP removes the user's TOTP. It returns ErrLastLogin instead if
@@ -255,13 +270,29 @@ func (s *Store) UserByOIDC(ctx context.Context, issuer, subject string) (*User, 
 		JOIN oidc_identities o ON o.user_id = u.id WHERE o.issuer = $1 AND o.subject = $2`, issuer, subject))
 }
 
-func (s *Store) LinkOIDC(ctx context.Context, userID int64, issuer, subject string) error {
-	_, err := s.pool.Exec(ctx, `INSERT INTO oidc_identities (user_id, issuer, subject) VALUES ($1, $2, $3)`,
+func insertOIDC(ctx context.Context, q querier, userID int64, issuer, subject string) error {
+	_, err := q.Exec(ctx, `INSERT INTO oidc_identities (user_id, issuer, subject) VALUES ($1, $2, $3)`,
 		userID, issuer, subject)
 	if isUniqueViolation(err) {
 		return ErrConflict
 	}
 	return err
+}
+
+// LinkOIDC links an identity to the user as it is, whoever asks. The server
+// links the identities of its users with LinkOIDCBy.
+func (s *Store) LinkOIDC(ctx context.Context, userID int64, issuer, subject string) error {
+	return insertOIDC(ctx, s.pool, userID, issuer, subject)
+}
+
+// LinkOIDCBy links the identity that a session of the user asked to link, or
+// returns ErrSessionEnded if that session has ended since (see bySession):
+// the login provider's page may have been open while the account was taken
+// back, identities included.
+func (s *Store) LinkOIDCBy(ctx context.Context, userID int64, session []byte, issuer, subject string) error {
+	return s.bySession(ctx, userID, session, lockShare, func(tx pgx.Tx) error {
+		return insertOIDC(ctx, tx, userID, issuer, subject)
+	})
 }
 
 // UnlinkOIDC removes a linked identity. With keepLogin it returns

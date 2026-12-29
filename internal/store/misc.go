@@ -27,10 +27,27 @@ type Invite struct {
 
 const inviteCols = `id, token_hash, role, grant_path, grant_perm, created_by, created_at, expires_at, used_at, used_by, mfa_exempt`
 
-func (s *Store) CreateInvite(ctx context.Context, inv *Invite) error {
-	return s.pool.QueryRow(ctx, `INSERT INTO invites (token_hash, role, grant_path, grant_perm, created_by, expires_at, mfa_exempt)
+func insertInvite(ctx context.Context, q querier, inv *Invite) error {
+	return q.QueryRow(ctx, `INSERT INTO invites (token_hash, role, grant_path, grant_perm, created_by, expires_at, mfa_exempt)
 		VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, created_at`,
 		inv.TokenHash, inv.Role, inv.GrantPath, inv.GrantPerm, inv.CreatedBy, inv.ExpiresAt, inv.MFAExempt).Scan(&inv.ID, &inv.CreatedAt)
+}
+
+// CreateInvite stores an invite as it is, whoever asks. The server makes the
+// invites of its administrators with CreateInviteBy.
+func (s *Store) CreateInvite(ctx context.Context, inv *Invite) error {
+	return insertInvite(ctx, s.pool, inv)
+}
+
+// CreateInviteBy stores the invite that a session of creator asked for, as
+// made by them. It returns ErrSessionEnded if the session has ended since
+// (see bySession): demoting or disabling an administrator deletes the invites
+// they made, and one that was being made meanwhile must not be left over.
+func (s *Store) CreateInviteBy(ctx context.Context, creator int64, session []byte, inv *Invite) error {
+	inv.CreatedBy = &creator
+	return s.bySession(ctx, creator, session, lockShare, func(tx pgx.Tx) error {
+		return insertInvite(ctx, tx, inv)
+	})
 }
 
 // An invite stands on the administrator who made it: it makes accounts only

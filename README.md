@@ -71,10 +71,14 @@ Whatever would outlive the session or weaken the account needs a login from the
 last 15 minutes: adding or removing a passkey, security key or single sign-on
 account, setting up the authenticator app, making an API token or a webhook,
 turning session binding off and, for admins, creating an invite, an account with
-a password or an admin, promoting a user, enabling a disabled admin, and
-resetting or unlinking another user's sign-in methods. On an account with a
-second factor, changing the password takes that factor too (at a recent login,
-or as a code).
+a password or an admin, promoting a user, enabling a disabled account, exempting
+an account from two-factor authentication, giving an account more access (a
+folder it could not reach, or `write` where it had `read`), releasing a share
+link name, and resetting or unlinking another user's sign-in methods. Taking
+away needs no recent login: disabling, demoting, narrowing access, ending an
+exemption, and "Log out everywhere", unless that is asked to unlink the single
+sign-on accounts as well. On an account with a second factor, changing the
+password takes that factor too (at a recent login, or as a code).
 
 Taking an account back ends what an intruder may have left on it, in one step,
 and says how many of each (in the answer, the audit log and the command's
@@ -90,9 +94,16 @@ output):
 
 Share links and webhooks are counted and stay, unless the reset is run with
 `-revoke-shares` / `-disable-webhooks` (`revoke_shares` / `disable_webhooks` for
-the admin's reset). API tokens are refused while the account's password has to
-be replaced (`reset-password -must-change`). An invite works only while the
-admin who made it exists, is enabled and is still an admin. After a reset of the
+the admin's reset). The share links that were made with an API token are the
+exception: they are revoked with the token, counted with what ended, and their
+link names can be used again by their owner at once. A request that was still
+being served when the account was taken back leaves nothing behind either: an
+API token, passkey, security key, authenticator app, single sign-on account or
+invite is stored only if the session that asked for it still stands at that
+moment, and the request is answered as logged out otherwise. API tokens are
+refused while the account's password has to be replaced
+(`reset-password -must-change`). An invite works only while the admin who made
+it exists, is enabled and is still an admin. After a reset of the
 second factors the first new one is set up after a login with the password, not
 through a login provider; an account that has no password is left with no way in
 until it gets one from `user reset-password`.

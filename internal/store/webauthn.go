@@ -69,13 +69,28 @@ func (s *Store) CountWebAuthn(ctx context.Context) (map[int64]int, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) AddWebAuthnCredential(ctx context.Context, c *WebAuthnCredential) error {
-	err := s.pool.QueryRow(ctx, `INSERT INTO webauthn_credentials (id, user_id, name, credential, passkey)
+func insertWebAuthnCredential(ctx context.Context, q querier, c *WebAuthnCredential) error {
+	err := q.QueryRow(ctx, `INSERT INTO webauthn_credentials (id, user_id, name, credential, passkey)
 		VALUES ($1,$2,$3,$4,$5) RETURNING created_at`, c.ID, c.UserID, c.Name, c.Credential, c.Passkey).Scan(&c.CreatedAt)
 	if isUniqueViolation(err) {
 		return ErrConflict
 	}
 	return err
+}
+
+// AddWebAuthnCredential stores a key as it is, whoever asks. The server
+// registers the keys of its users with AddWebAuthnCredentialBy.
+func (s *Store) AddWebAuthnCredential(ctx context.Context, c *WebAuthnCredential) error {
+	return insertWebAuthnCredential(ctx, s.pool, c)
+}
+
+// AddWebAuthnCredentialBy stores the key that a session of its user
+// registered, or returns ErrSessionEnded if the session has ended since (see
+// bySession).
+func (s *Store) AddWebAuthnCredentialBy(ctx context.Context, session []byte, c *WebAuthnCredential) error {
+	return s.bySession(ctx, c.UserID, session, lockShare, func(tx pgx.Tx) error {
+		return insertWebAuthnCredential(ctx, tx, c)
+	})
 }
 
 // UseWebAuthnCredential stores the credential's updated state (sign count,

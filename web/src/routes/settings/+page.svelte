@@ -44,6 +44,9 @@
   // Unlinking the single sign-on accounts with the password change (or with
   // "log out everywhere") is for when someone else may have had the account.
   let pwUnlink = $state(false);
+  // A new password revokes the API tokens. The tokens card loads its own
+  // list, which no reload of the page data reaches: it is made anew.
+  let tokensEpoch = $state(0);
 
   // Linking starts with a request of ours, which answers with the provider's
   // sign-in page to go to.
@@ -85,6 +88,7 @@
       pwUnlink = false;
       // This session was replaced, not ended.
       pwMsg = `Password changed. ${describeRevoked(r.revoked, 1)}`.trim();
+      tokensEpoch++;
       // Reloads the account and the session list.
       await invalidateAll();
     } catch (x) {
@@ -260,9 +264,9 @@
           </label>
         {/if}
         <p class="small muted">
-          A new password logs out your other sessions and revokes your API tokens{me.user.role ===
-          'admin'
-            ? ' and the invites you created that nobody has used yet'
+          A new password logs out your other sessions and revokes your API tokens, with the share
+          links made with them{me.user.role === 'admin'
+            ? ', and the invites you created that nobody has used yet'
             : ''}.
         </p>
         {#if pwErr}<div class="error" role="alert">{pwErr}</div>{/if}
@@ -328,7 +332,7 @@
     {/if}
 
     {#if !me.restricted && !me.must_change_password}
-      <TokensCard />
+      {#key tokensEpoch}<TokensCard />{/key}
       <WebhooksCard admin={me.user.role === 'admin'} />
     {/if}
 
@@ -383,9 +387,9 @@
     onclose={() => (logoutOpen = false)}
   >
     <p>
-      This ends every session of your account, this one included, and revokes your API tokens{me
-        .user.role === 'admin'
-        ? ' and the invites you created that nobody has used yet'
+      This ends every session of your account, this one included, and revokes your API tokens, with
+      the share links made with them{me.user.role === 'admin'
+        ? ', and the invites you created that nobody has used yet'
         : ''}. If someone else may have had access to your account, change your password as well.
     </p>
     {#if me.has_password && me.oidc?.length}

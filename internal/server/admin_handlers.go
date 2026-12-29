@@ -5,11 +5,13 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
 	"filebrowser/internal/audit"
 	"filebrowser/internal/auth"
+	"filebrowser/internal/files"
 	"filebrowser/internal/httpx"
 	"filebrowser/internal/store"
 )
@@ -64,14 +66,22 @@ func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 const errAdminExempt = "admins always need two-factor authentication; only other users can be exempted"
 
 // What an administrator's session can leave behind that outlives it: an
-// account with a password the maker knows, an administrator, an invite. Like
-// a user's own sign-in methods, these are not for a session that may be a
-// copy, so they take a recent login (see requireFreshLogin).
+// account with a password the maker knows, an administrator, an invite. An
+// account that exists already comes to the same when it is enabled again,
+// let in without a second factor or given more access: whoever knows its
+// password then has what a new account would give them. Like a user's own
+// sign-in methods, these are not for a session that may be a copy, so they
+// take a recent login (see requireFreshLogin). Taking away (disabling,
+// demoting, narrowing grants, ending an exemption) is for any session.
 const (
 	freshToMakeAccount = "create an account that can log in"
 	freshToMakeAdmin   = "make an administrator"
 	freshToInvite      = "create an invite"
 	freshToReset       = "remove a user's sign-in methods"
+	freshToEnable      = "enable an account"
+	freshToExempt      = "exempt an account from two-factor authentication"
+	freshToGrant       = "give an account more access"
+	freshToRelease     = "release a link name"
 )
 
 func validRole(r string) bool { return r == "admin" || r == "user" }
@@ -86,6 +96,16 @@ func cleanGrants(in []store.Grant) ([]store.Grant, bool) {
 		out = append(out, store.Grant{Path: p, Permission: g.Permission})
 	}
 	return out, true
+}
+
+// grantsWiden reports whether the grants after give access that those before
+// do not: a path that none of them covers, or write where there was read.
+func grantsWiden(before, after []store.Grant) bool {
+	return slices.ContainsFunc(after, func(g store.Grant) bool {
+		return !slices.ContainsFunc(before, func(b store.Grant) bool {
+			return files.Within(g.Path, b.Path) && (b.Permission == "write" || g.Permission == "read")
+		})
+	})
 }
 
 func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
@@ -212,11 +232,22 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// One more administrator who can log in: a promotion, or a disabled
-	// administrator enabled again.
+	// One more administrator who can log in (a promotion, or a disabled
+	// administrator enabled again), one more account that can (any other
+	// that is enabled again), or one that no longer needs a second factor to.
 	promote := willBeAdmin && !target.IsAdmin()
 	enable := req.Disabled != nil && !*req.Disabled && target.Disabled
-	if (promote || enable && willBeAdmin) && !requireFreshLoginTo(w, me, freshToMakeAdmin) {
+	exempt := req.MFAExempt != nil && *req.MFAExempt && !target.MFAExempt
+	fresh := ""
+	switch {
+	case promote || enable && willBeAdmin:
+		fresh = freshToMakeAdmin
+	case enable:
+		fresh = freshToEnable
+	case exempt:
+		fresh = freshToExempt
+	}
+	if fresh != "" && !requireFreshLoginTo(w, me, fresh) {
 		return
 	}
 	// Privilege changes end existing sessions. A user who is disabled, or no
@@ -293,6 +324,9 @@ func (s *Server) handleAdminSetGrants(w http.ResponseWriter, r *http.Request) {
 		httpx.InternalError(w, r, err)
 		return
 	}
+	if grantsWiden(before, grants) && !requireFreshLoginTo(w, httpx.IdentityFrom(ctx), freshToGrant) {
+		return
+	}
 	if err := s.store.SetGrants(ctx, uid, grants); err != nil {
 		httpx.InternalError(w, r, err)
 		return
@@ -349,6 +383,9 @@ func (s *Server) handleAdminResetTOTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.FileError(w, r, err)
 		return
+	}
+	if req.DisableWebhooks {
+		s.hooks.ForgetUser(target.ID) // what still waits for the disabled hooks is not sent
 	}
 	s.audit.Log(ctx, audit.AdminResetTOTP, target.Username, map[string]any{"revoked": rev})
 	httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": rev})
@@ -512,8 +549,12 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 	}
 	token := auth.NewToken(24)
 	inv := &store.Invite{TokenHash: s.keys.HashToken(token), Role: req.Role, GrantPath: req.GrantPath,
-		GrantPerm: req.GrantPerm, CreatedBy: &me.User.ID, ExpiresAt: time.Now().Add(exp).UTC(), MFAExempt: req.MFAExempt}
-	if err := s.store.CreateInvite(ctx, inv); err != nil {
+		GrantPerm: req.GrantPerm, ExpiresAt: time.Now().Add(exp).UTC(), MFAExempt: req.MFAExempt}
+	// Stored only if this session still stands: an administrator who was
+	// demoted or disabled meanwhile lost their invites, this one included.
+	if err := s.store.CreateInviteBy(ctx, me.User.ID, me.Session.IDHash, inv); sessionEnded(w, err) {
+		return
+	} else if err != nil {
 		httpx.InternalError(w, r, err)
 		return
 	}

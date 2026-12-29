@@ -146,6 +146,19 @@ func sessionStarted(w http.ResponseWriter, r *http.Request, err error) bool {
 	return false
 }
 
+// sessionEnded reports whether err says that the session of a request ended
+// while the request was being served (store.ErrSessionEnded), and answers the
+// request if so: as the next one on that session will be answered. What the
+// request was going to leave behind has not been stored. The cookie stays:
+// it may hold the session that replaced this one.
+func sessionEnded(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, store.ErrSessionEnded) {
+		return false
+	}
+	httpx.ErrorCode(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+	return true
+}
+
 // rotateSessions ends all of the user's sessions and starts a new one for
 // this client, after a change in privilege or credentials.
 func (s *Server) rotateSessions(w http.ResponseWriter, r *http.Request, id *httpx.Identity, mfa bool) bool {
@@ -196,12 +209,23 @@ func (s *Server) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	id := httpx.IdentityFrom(ctx)
+	// Logging out everywhere is for any session. Unlinking takes sign-in
+	// methods away, which is not for one that may be a copy (as in
+	// handleOIDCUnlink): its user may sign in through nothing else.
+	if req.UnlinkOIDC && !requireFreshLoginTo(w, id, "remove a sign-in method") {
+		return
+	}
 	if req.UnlinkOIDC && id.User.PasswordHash == "" {
 		httpx.ErrorCode(w, http.StatusConflict, "last_login_method", "set a password before unlinking your only login provider")
 		return
 	}
-	rev, err := s.store.Recover(ctx, id.User.ID, store.Recovery{Revoke: selfRecovery(req.UnlinkOIDC)}, time.Now())
-	if err != nil {
+	// A session that has ended meanwhile has nothing left to end, and takes
+	// nothing from the account that was taken back from it.
+	rev, err := s.store.Recover(ctx, id.User.ID, store.Recovery{Revoke: selfRecovery(req.UnlinkOIDC),
+		BySession: id.Session.IDHash}, time.Now())
+	if sessionEnded(w, err) {
+		return
+	} else if err != nil {
 		httpx.InternalError(w, r, err)
 		return
 	}

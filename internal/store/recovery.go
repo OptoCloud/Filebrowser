@@ -29,7 +29,8 @@ type Revoke struct {
 	SecondFactors bool
 	// Shares revokes the share links, and Webhooks disables the webhooks.
 	// Neither gives access to the account, so a recovery leaves them unless
-	// asked; what it leaves is counted (see Revoked).
+	// asked; what it leaves is counted (see Revoked). The links that were
+	// made with an API token are the token's and go with Tokens, asked or not.
 	Shares   bool
 	Webhooks bool
 }
@@ -47,6 +48,13 @@ type Recovery struct {
 	MustChange bool
 	// Update, if not nil, is applied as by UpdateUser.
 	Update *UserUpdate
+	// BySession, if not nil, is the session of the user that asks for this
+	// (a new password, "log out everywhere"). Recover then changes nothing
+	// and returns ErrSessionEnded unless that session still stands and the
+	// user is enabled: a request that was let in before another recovery and
+	// gets here after it must not put its own password in place of the new
+	// one (see bySession).
+	BySession []byte
 	Revoke
 }
 
@@ -79,9 +87,22 @@ func (s *Store) Recover(ctx context.Context, userID int64, rec Recovery, at time
 		// The row lock puts this in order with the removal of a single factor
 		// or identity and with the redemption of the user's invites, which
 		// all take it first.
-		if err := tx.QueryRow(ctx, `SELECT totp_secret IS NOT NULL FROM users WHERE id = $1 FOR UPDATE`, userID).
-			Scan(&out.TOTP); err != nil {
+		var disabled bool
+		if err := tx.QueryRow(ctx, `SELECT totp_secret IS NOT NULL, disabled FROM users WHERE id = $1 FOR UPDATE`, userID).
+			Scan(&out.TOTP, &disabled); err != nil {
 			return notFound(err)
+		}
+		if rec.BySession != nil {
+			// Under the row lock, like everything else that ends sessions
+			// here: whoever came first has committed.
+			var stands bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sessions WHERE id_hash = $2 AND user_id = $1)`,
+				userID, rec.BySession).Scan(&stands); err != nil {
+				return err
+			}
+			if !stands || disabled {
+				return ErrSessionEnded
+			}
 		}
 		out.TOTP = out.TOTP && rec.SecondFactors
 		if rec.Password != nil {
@@ -135,6 +156,18 @@ func (s *Store) Recover(ctx context.Context, userID int64, rec Recovery, at time
 				WHERE user_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)`, userID, at); err != nil {
 				return err
 			}
+			// The links made with the tokens go with them, as when one token
+			// is revoked (RevokeTokenShares). They have stopped working in
+			// any case (Share.TokenEnded); this shows them as revoked and
+			// lets their owner use their link names again. Every token of
+			// the user has ended now, so these are all the links of theirs
+			// that were made with one. Those that worked until now are counted.
+			if err := tx.QueryRow(ctx, `WITH ended AS (
+					UPDATE shares SET revoked_at = $2 WHERE owner_id = $1 AND token_id IS NOT NULL AND revoked_at IS NULL
+					RETURNING expires_at)
+				SELECT count(*) FILTER (WHERE expires_at > $2) FROM ended`, userID, at).Scan(&out.Shares); err != nil {
+				return err
+			}
 		}
 		if rec.Invites {
 			if err := count(&out.Invites, `DELETE FROM invites WHERE created_by = $1 AND used_at IS NULL`, userID); err != nil {
@@ -147,10 +180,12 @@ func (s *Store) Recover(ctx context.Context, userID int64, rec Recovery, at time
 			}
 		}
 		if rec.Shares {
-			if err := count(&out.Shares, `UPDATE shares SET revoked_at = $2
+			var rest int64 // beside those that went with the tokens
+			if err := count(&rest, `UPDATE shares SET revoked_at = $2
 				WHERE owner_id = $1 AND revoked_at IS NULL AND expires_at > $2`, userID, at); err != nil {
 				return err
 			}
+			out.Shares += rest
 		}
 		if rec.Webhooks {
 			if err := count(&out.Webhooks, `UPDATE webhooks SET disabled = true WHERE user_id = $1 AND NOT disabled`, userID); err != nil {

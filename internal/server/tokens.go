@@ -239,7 +239,12 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		exp := time.Now().Add(time.Duration(req.ExpiresIn) * time.Second).UTC()
 		t.ExpiresAt = &exp
 	}
-	if err := s.store.CreateAPIToken(ctx, t); err != nil {
+	// Stored only if this session still stands: a password change or "log
+	// out everywhere" that came in meanwhile has revoked the tokens, and
+	// must not find a new one made after it.
+	if err := s.store.CreateAPITokenBy(ctx, id.Session.IDHash, t); sessionEnded(w, err) {
+		return
+	} else if err != nil {
 		httpx.InternalError(w, r, err)
 		return
 	}

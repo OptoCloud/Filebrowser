@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type Session struct {
@@ -58,6 +60,53 @@ func (s *Store) StartSession(ctx context.Context, sess *Session, epoch int64) er
 		}
 		_, err := tx.Exec(ctx, insertSession, sess.values()...)
 		return err
+	})
+}
+
+// ErrSessionEnded refuses what a session asked for once the session has ended.
+var ErrSessionEnded = errors.New("session ended")
+
+// querier is the pool or a transaction.
+type querier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// How bySession locks the user's row: lockShare for what adds a row that
+// refers to the user, lockUpdate for what changes the user's own row. (Two
+// transactions that each held the shared lock and then went on to change the
+// row would wait for each other.)
+const (
+	lockShare  = `FOR SHARE`
+	lockUpdate = `FOR NO KEY UPDATE`
+)
+
+// bySession runs fn in a transaction for the session that asked for what fn
+// stores: something that outlives the request, like an API token, a key, a
+// linked identity or an invite. It returns ErrSessionEnded without running fn
+// if that session no longer stands, or its user is disabled or gone.
+//
+// A request is let in on its session before it gets here, and access to the
+// account can be taken back in between (see Recover), which must not leave
+// the request able to add to what was just taken away. The lock on the
+// user's row puts the two in order, as in StartSession: either this waits
+// and then finds its session gone, or Recover waits and takes what fn stored
+// with the rest. The session is what is looked at, not the user's AuthEpoch:
+// a request reads the session and then the user, so it may hold the new
+// count beside a session that has ended.
+func (s *Store) bySession(ctx context.Context, userID int64, session []byte, lock string, fn func(tx pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var one int
+		err := tx.QueryRow(ctx, `SELECT 1 FROM users WHERE id = $1 AND NOT disabled `+lock, userID).Scan(&one)
+		if err == nil {
+			err = tx.QueryRow(ctx, `SELECT 1 FROM sessions WHERE id_hash = $2 AND user_id = $1`, userID, session).Scan(&one)
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrSessionEnded
+		} else if err != nil {
+			return err
+		}
+		return fn(tx)
 	})
 }
 

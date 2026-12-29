@@ -138,7 +138,15 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "invalid code")
 		return
 	}
-	if err := s.store.EnableTOTP(ctx, id.User.ID, id.User.TOTPPending, step); err != nil {
+	// Enabled only if this session still stands and the secret is still the
+	// one that is pending: a recovery ends the session and clears the
+	// secret, and must not be followed by a second factor from before it.
+	if err := s.store.EnableTOTPBy(ctx, id.User.ID, id.Session.IDHash, id.User.TOTPPending, step); sessionEnded(w, err) {
+		return
+	} else if errors.Is(err, store.ErrNotFound) {
+		httpx.Error(w, http.StatusBadRequest, "start setup first")
+		return
+	} else if err != nil {
 		httpx.InternalError(w, r, err)
 		return
 	}
