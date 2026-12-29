@@ -63,6 +63,17 @@ func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 
 const errAdminExempt = "admins always need two-factor authentication; only other users can be exempted"
 
+// What an administrator's session can leave behind that outlives it: an
+// account with a password the maker knows, an administrator, an invite. Like
+// a user's own sign-in methods, these are not for a session that may be a
+// copy, so they take a recent login (see requireFreshLogin).
+const (
+	freshToMakeAccount = "create an account that can log in"
+	freshToMakeAdmin   = "make an administrator"
+	freshToInvite      = "create an invite"
+	freshToReset       = "remove a user's sign-in methods"
+)
+
 func validRole(r string) bool { return r == "admin" || r == "user" }
 
 func cleanGrants(in []store.Grant) ([]store.Grant, bool) {
@@ -107,6 +118,11 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	grants, ok := cleanGrants(req.Grants)
 	if !ok {
 		httpx.Error(w, http.StatusBadRequest, "invalid grants")
+		return
+	}
+	me := httpx.IdentityFrom(r.Context())
+	if req.Role == "admin" && !requireFreshLoginTo(w, me, freshToMakeAdmin) ||
+		req.Role != "admin" && req.Password != "" && !requireFreshLoginTo(w, me, freshToMakeAccount) {
 		return
 	}
 	hash, mustChange := "", false
@@ -196,20 +212,31 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.store.UpdateUser(ctx, uid, store.UserUpdate{Role: req.Role, QuotaBytes: req.QuotaBytes, Disabled: req.Disabled, MFAExempt: req.MFAExempt}); err != nil {
+	// One more administrator who can log in: a promotion, or a disabled
+	// administrator enabled again.
+	promote := willBeAdmin && !target.IsAdmin()
+	enable := req.Disabled != nil && !*req.Disabled && target.Disabled
+	if (promote || enable && willBeAdmin) && !requireFreshLoginTo(w, me, freshToMakeAdmin) {
+		return
+	}
+	// Privilege changes end existing sessions. A user who is disabled, or no
+	// longer an administrator, also loses what they made that would let
+	// them, or someone they gave it to, back in: the invites nobody has
+	// redeemed and, when disabled, the API tokens (which would otherwise
+	// work again the moment the account is enabled).
+	rec := store.Recovery{Update: &store.UserUpdate{Role: req.Role, QuotaBytes: req.QuotaBytes, Disabled: req.Disabled, MFAExempt: req.MFAExempt}}
+	rec.Sessions = (req.Role != nil && *req.Role != target.Role) || disable
+	rec.Invites = demote || disable
+	rec.Tokens = disable
+	rev, err := s.store.Recover(ctx, uid, rec, time.Now())
+	if err != nil {
 		httpx.FileError(w, r, err)
 		return
 	}
-	// Privilege changes invalidate existing sessions.
-	if (req.Role != nil && *req.Role != target.Role) || disable {
-		if _, err := s.store.DeleteUserSessions(ctx, uid, nil); err != nil {
-			httpx.InternalError(w, r, err)
-			return
-		}
-	}
 	s.files.InvalidateUsage(uid)
-	s.audit.Log(ctx, audit.AdminUserUpdate, target.Username, req)
-	httpx.OK(w)
+	s.audit.Log(ctx, audit.AdminUserUpdate, target.Username, map[string]any{"role": req.Role, "quota_bytes": req.QuotaBytes,
+		"disabled": req.Disabled, "mfa_exempt": req.MFAExempt, "revoked": rev})
+	httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": rev})
 }
 
 func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
@@ -235,11 +262,13 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		httpx.InternalError(w, r, err)
 		return
 	}
-	if err := s.store.DeleteUser(ctx, uid); err != nil {
+	// The invites the user made go with them (see store.DeleteUser).
+	invites, err := s.store.DeleteUser(ctx, uid)
+	if err != nil {
 		httpx.FileError(w, r, err)
 		return
 	}
-	s.audit.Log(ctx, audit.AdminUserDelete, target.Username, nil)
+	s.audit.Log(ctx, audit.AdminUserDelete, target.Username, map[string]any{"invites": invites})
 	httpx.OK(w)
 }
 
@@ -292,23 +321,110 @@ func (s *Server) handleAdminSetGrants(w http.ResponseWriter, r *http.Request) {
 	httpx.OK(w)
 }
 
+// handleAdminResetTOTP is the administrator's recovery of an account whose
+// second factor is lost or no longer trusted. It removes TOTP and every key,
+// and with them every other way in that does not take the password: sessions,
+// API tokens, linked login-provider identities, invites and logins in
+// progress. Otherwise a linked identity would log straight in to the account
+// that now has no second factor. Share links and webhooks stay unless asked.
 func (s *Server) handleAdminResetTOTP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RevokeShares    bool `json:"revoke_shares"`
+		DisableWebhooks bool `json:"disable_webhooks"`
+	}
+	if r.ContentLength != 0 && !httpx.Decode(w, r, &req) {
+		return
+	}
 	target, ok := s.targetUser(w, r)
 	if !ok {
 		return
 	}
-	uid := target.ID
 	ctx := r.Context()
-	if err := s.store.ResetSecondFactors(ctx, uid); err != nil {
+	if !requireFreshLoginTo(w, httpx.IdentityFrom(ctx), freshToReset) {
+		return
+	}
+	rv := store.RevokeAccess
+	rv.SecondFactors, rv.OIDC, rv.Shares, rv.Webhooks = true, true, req.RevokeShares, req.DisableWebhooks
+	rev, err := s.store.Recover(ctx, target.ID, store.Recovery{Revoke: rv}, time.Now())
+	if err != nil {
 		httpx.FileError(w, r, err)
 		return
 	}
-	if _, err := s.store.DeleteUserSessions(ctx, uid, nil); err != nil {
+	s.audit.Log(ctx, audit.AdminResetTOTP, target.Username, map[string]any{"revoked": rev})
+	httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": rev})
+}
+
+// handleAdminUserOIDC lists the login-provider identities linked to a user.
+// Only the user sees them otherwise, and an identity someone else linked to
+// the account is a way in that no password change removes.
+func (s *Server) handleAdminUserOIDC(w http.ResponseWriter, r *http.Request) {
+	target, ok := s.targetUser(w, r)
+	if !ok {
+		return
+	}
+	idents, err := s.store.OIDCIdentities(r.Context(), target.ID)
+	if err != nil {
 		httpx.InternalError(w, r, err)
 		return
 	}
-	s.audit.Log(ctx, audit.AdminResetTOTP, target.Username, nil)
-	httpx.OK(w)
+	if idents == nil {
+		idents = []store.OIDCIdentity{}
+	}
+	httpx.JSON(w, http.StatusOK, idents)
+}
+
+// handleAdminUnlinkOIDC unlinks one identity of a user, or all of them. An
+// administrator may leave an account with no way to log in (the user's own
+// unlinking may not); the answer says when that happened.
+func (s *Server) handleAdminUnlinkOIDC(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Issuer  string `json:"issuer"`
+		Subject string `json:"subject"`
+		All     bool   `json:"all"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	target, ok := s.targetUser(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	if !requireFreshLoginTo(w, httpx.IdentityFrom(ctx), freshToReset) {
+		return
+	}
+	if req.All == (req.Issuer != "" || req.Subject != "") {
+		httpx.Error(w, http.StatusBadRequest, "name an issuer and subject, or all")
+		return
+	}
+	details := map[string]any{}
+	if req.All {
+		// Which sessions came from which identity is not recorded: they all end.
+		rev, err := s.store.Recover(ctx, target.ID, store.Recovery{Revoke: store.Revoke{Sessions: true, OIDC: true}}, time.Now())
+		if err != nil {
+			httpx.FileError(w, r, err)
+			return
+		}
+		details["oidc_identities"], details["sessions"] = rev.OIDC, rev.Sessions
+	} else {
+		ended, err := s.store.UnlinkOIDC(ctx, target.ID, req.Issuer, req.Subject, false, nil)
+		if err != nil {
+			httpx.FileError(w, r, err)
+			return
+		}
+		details["issuer"], details["subject"] = req.Issuer, req.Subject
+		details["oidc_identities"], details["sessions"] = 1, ended
+	}
+	left, err := s.store.OIDCIdentities(ctx, target.ID)
+	if err != nil {
+		httpx.InternalError(w, r, err)
+		return
+	}
+	details["oidc_identities_left"] = len(left)
+	details["no_login"] = len(left) == 0 && target.PasswordHash == ""
+	s.audit.Log(ctx, audit.AdminOIDCUnlink, target.Username, details)
+	details["ok"] = true
+	httpx.JSON(w, http.StatusOK, details)
 }
 
 func (s *Server) handleAdminSessions(w http.ResponseWriter, r *http.Request) {
@@ -390,6 +506,10 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 	}
 	ctx := r.Context()
 	me := httpx.IdentityFrom(ctx)
+	// An invite makes an account for whoever holds it, for up to 30 days.
+	if !requireFreshLoginTo(w, me, freshToInvite) {
+		return
+	}
 	token := auth.NewToken(24)
 	inv := &store.Invite{TokenHash: s.keys.HashToken(token), Role: req.Role, GrantPath: req.GrantPath,
 		GrantPerm: req.GrantPerm, CreatedBy: &me.User.ID, ExpiresAt: time.Now().Add(exp).UTC(), MFAExempt: req.MFAExempt}

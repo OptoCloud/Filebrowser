@@ -81,12 +81,16 @@ internet -> Cloudflare Tunnel -> Go binary (unprivileged LXC on pve01)
 - No user enumeration: identical errors and similar timing for unknown users (hash a dummy password).
 - TOTP 2FA, mandatory for admins and for anyone who can upload or create shares.
 - No email password reset in v1. Admins reset via CLI on the server.
+- Recovery evicts: a password change, "log out everywhere", `reset-password`, `reset-totp` and disabling end the sessions and logins in progress, revoke the API tokens and delete the unredeemed invites of the user in one transaction; the resets also unlink OIDC identities (the user's own actions on request). Counts go to the audit log and the CLI output. API tokens are refused while `must_change_password` is set.
+- A session records when its user authenticated and keeps that time when rotated. Adding or removing a sign-in method, minting a token, and admin actions that create credentials or admins need an authentication from the last 15 minutes.
+- Invites are valid only while their creator exists, is enabled and is an admin.
 - No public signup. Users are created by an admin or via expiring invite links.
 
 ### OIDC
 
 - `coreos/go-oidc` + `golang.org/x/oauth2`, with PKCE, `state` and `nonce`.
 - Accounts linked by `iss + sub`, never auto-linked by email.
+- A login through a provider alone cannot enroll the first second factor of an account that has a password. Admins can list and unlink a user's identities (API and CLI).
 - Allowed issuers and (optionally) allowed users/groups configured explicitly.
 
 ### Sessions and CSRF
@@ -139,7 +143,7 @@ Uses the distribution's ffmpeg (Debian 13: 7.1, security-supported; jellyfin-ffm
 
 - `users`: id, username, password_hash, role, quota_bytes, totp_secret (encrypted), created_at, disabled (a per-user root folder is a `write` grant on e.g. `users/alice`)
 - `oidc_identities`: user_id, issuer, subject, created_at
-- `sessions`: id_hash, user_id, created_at, last_seen_at, expires_at, ip, user_agent
+- `sessions`: id_hash, user_id, created_at, auth_at, last_seen_at, expires_at, ip, user_agent
 - `grants`: user_id, path, permission (read / read-write)
 - `shares`: id, token_hash, owner_id, path, kind (download / upload-only), password_hash, expires_at, max_downloads, download_count, revoked_at
 - `invites`: token_hash, role, root_path, expires_at, used_at

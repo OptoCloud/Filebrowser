@@ -2,7 +2,8 @@
   import { page } from '$app/state';
   import { del, errorMessage, get, patch, post, put } from '#lib/api.js';
   import { GB, formatDate, formatSize } from '#lib/format.js';
-  import type { AdminUser, Grant } from '#lib/types.js';
+  import { describeRevoked } from '#lib/recovery.js';
+  import type { AdminUser, Grant, Revoked } from '#lib/types.js';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import MfaExemptToggle from './MfaExemptToggle.svelte';
@@ -83,7 +84,7 @@
     if (!u) return;
     modalErr = '';
     try {
-      await patch('/api/admin/users/' + u.id, {
+      const r = await patch<{ revoked?: Revoked }>('/api/admin/users/' + u.id, {
         role: ed.role,
         quota_bytes: Math.round((ed.quotaGB || 0) * GB),
         disabled: ed.disabled,
@@ -91,7 +92,10 @@
       });
       await put('/api/admin/users/' + u.id + '/grants', edGrants);
       editing = null;
-      notice = `Saved ${u.username}.`;
+      // Disabling or demoting a user ends things of theirs: say which.
+      const rev = r?.revoked;
+      const ended = !!rev && rev.sessions + rev.tokens + rev.invites > 0;
+      notice = `Saved ${u.username}.` + (ended ? ' ' + describeRevoked(rev) : '');
       void loadUsers();
     } catch (x) {
       modalErr = errorMessage(x);
@@ -116,8 +120,10 @@
     confirmReset = null;
     if (!u) return;
     try {
-      await post(`/api/admin/users/${u.id}/reset-totp`);
-      notice = `Two-factor reset for ${u.username}; they must set it up again at next login if required.`;
+      const r = await post<{ revoked: Revoked }>(`/api/admin/users/${u.id}/reset-totp`);
+      notice =
+        `Two-factor reset for ${u.username}; they must set it up again at next login if required. ` +
+        describeRevoked(r.revoked);
     } catch (x) {
       err = errorMessage(x);
     }
@@ -302,7 +308,8 @@
         </label>
       </div>
       <label class="inline">
-        <input type="checkbox" bind:checked={ed.disabled} /> Disabled (cannot log in, shares stop working)
+        <input type="checkbox" bind:checked={ed.disabled} /> Disabled (cannot log in, shares stop working,
+        API tokens are revoked)
       </label>
       {#if ed.role !== 'admin'}
         <MfaExemptToggle bind:checked={ed.mfaExempt} />
@@ -343,7 +350,15 @@
   >
     <p>
       {confirmReset.username} will be logged out, and their authenticator app and all security keys and
-      passkeys are removed. They must set up two-factor again if their account requires it.
+      passkeys are removed. So that nothing but the password gets back in, their API tokens, linked single
+      sign-on accounts and unused invites are removed too. They must set up two-factor again if their
+      account requires it.
     </p>
+    {#if !confirmReset.has_password}
+      <p>
+        This account has no password: after the reset nobody can log in to it until it is given one
+        on the server with <code>filebrowser user reset-password {confirmReset.username}</code>.
+      </p>
+    {/if}
   </ConfirmDialog>
 {/if}

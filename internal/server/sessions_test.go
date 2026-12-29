@@ -14,10 +14,16 @@ import (
 // session logs u in directly, as an OIDC login created age ago.
 func (h *harness) session(u *store.User, age time.Duration) *client {
 	h.t.Helper()
+	return h.sessionBy(u, age, "oidc")
+}
+
+// sessionBy is session for a login by method ("password", "oidc", ...).
+func (h *harness) sessionBy(u *store.User, age time.Duration, method string) *client {
+	h.t.Helper()
 	token := auth.NewToken(32)
 	now := time.Now()
 	err := h.store.CreateSession(context.Background(), &store.Session{IDHash: h.srv.keys.HashToken(token), UserID: u.ID,
-		CreatedAt: now.Add(-age), LastSeenAt: now, ExpiresAt: now.Add(time.Hour), AuthMethod: "oidc", MFA: true})
+		CreatedAt: now.Add(-age), AuthAt: now.Add(-age), LastSeenAt: now, ExpiresAt: now.Add(time.Hour), AuthMethod: method, MFA: true})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -70,7 +76,7 @@ func TestPendingLoginFromCookie(t *testing.T) {
 	if rec := c.do("POST", "/api/auth/login/totp", body); !strings.Contains(rec.Body.String(), "login_expired") {
 		t.Fatalf("without a pending login: %d %s", rec.Code, rec.Body.String())
 	}
-	c.cookies["fb_pending"] = &http.Cookie{Name: "fb_pending", Value: h.srv.pending.add(u.ID, "oidc")}
+	c.cookies["fb_pending"] = &http.Cookie{Name: "fb_pending", Value: h.srv.pending.add(u, "oidc")}
 	rec := c.do("POST", "/api/auth/login/totp", body)
 	if rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), "login_expired") {
 		t.Fatalf("pending login from the cookie: %d %s", rec.Code, rec.Body.String())

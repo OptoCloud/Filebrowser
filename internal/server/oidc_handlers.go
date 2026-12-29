@@ -97,12 +97,19 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	if !trust && (totp || keys > 0) {
 		// The pending login goes in a cookie, not in the address, where it
 		// would stay in the browser's history.
-		auth.SetCookie(w, auth.Cookie{Name: s.pendingCookie(), Value: s.pending.add(user.ID, "oidc"), MaxAge: 300,
+		auth.SetCookie(w, auth.Cookie{Name: s.pendingCookie(), Value: s.pending.add(user, "oidc"), MaxAge: 300,
 			SameSite: http.SameSiteStrictMode}, s.sessions.Secure)
 		http.Redirect(w, r, "/login?mfa=cookie&methods="+strings.Join(methods(totp, keys), ","), http.StatusFound)
 		return
 	}
-	if !s.startSession(w, r, user.ID, "oidc", trust) {
+	if _, err := s.sessions.Create(ctx, w, r, user.ID, user.AuthEpoch, "oidc", trust, httpx.IP(ctx)); errors.Is(err, auth.ErrLoginExpired) {
+		// The identity was unlinked or the account reset while the
+		// provider's page was open.
+		s.audit.LogUser(ctx, &user.ID, audit.OIDCDenied, target, map[string]any{"reason": "login expired"})
+		s.loginRedirect(w, r, "oidc_failed")
+		return
+	} else if err != nil {
+		httpx.InternalError(w, r, err)
 		return
 	}
 	s.audit.LogUser(ctx, &user.ID, audit.OIDCLogin, target, nil)
@@ -118,7 +125,7 @@ func (s *Server) linkSessionValid(ctx context.Context, ident *auth.OIDCIdentity)
 	}
 	sess, err := s.store.SessionByHash(ctx, ident.LinkSession)
 	if err != nil || sess.UserID != ident.LinkUserID || !s.sessions.Live(sess) ||
-		time.Since(sess.CreatedAt) > freshLogin+10*time.Minute {
+		time.Since(sess.AuthAt) > freshLogin+10*time.Minute {
 		return false
 	}
 	user, err := s.store.UserByID(ctx, sess.UserID)
@@ -134,7 +141,12 @@ func (s *Server) handleOIDCUnlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := httpx.IdentityFrom(r.Context())
-	err := s.store.UnlinkOIDC(r.Context(), id.User.ID, req.Issuer, req.Subject)
+	// Like removing a key: a copied session must not be able to take a
+	// sign-in method away.
+	if !requireFreshLoginTo(w, id, "remove a sign-in method") {
+		return
+	}
+	ended, err := s.store.UnlinkOIDC(r.Context(), id.User.ID, req.Issuer, req.Subject, true, id.Session.IDHash)
 	if errors.Is(err, store.ErrLastLogin) {
 		httpx.ErrorCode(w, http.StatusConflict, "last_login_method", "set a password before unlinking your only login provider")
 		return
@@ -142,6 +154,6 @@ func (s *Server) handleOIDCUnlink(w http.ResponseWriter, r *http.Request) {
 		httpx.FileError(w, r, err)
 		return
 	}
-	s.audit.Log(r.Context(), audit.OIDCUnlinked, req.Issuer+" "+req.Subject, nil)
+	s.audit.Log(r.Context(), audit.OIDCUnlinked, req.Issuer+" "+req.Subject, map[string]any{"sessions": ended})
 	httpx.OK(w)
 }

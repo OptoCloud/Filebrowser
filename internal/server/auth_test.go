@@ -60,12 +60,12 @@ func TestNewCredentialNeedsFreshLogin(t *testing.T) {
 	h := newHarness(t)
 	u := h.user("reader", "user")
 	for _, ep := range []string{"/api/auth/totp/setup", "/api/me/webauthn/register/begin"} {
-		rec := h.session(u, time.Hour).do("POST", ep, map[string]string{})
+		rec := h.sessionBy(u, time.Hour, "password").do("POST", ep, map[string]string{})
 		expect(t, rec, 401)
 		if decode[map[string]string](t, rec)["code"] != "reauth_required" {
 			t.Fatalf("%s: body %s", ep, rec.Body.String())
 		}
-		expect(t, h.session(u, time.Minute).do("POST", ep, map[string]string{}), 200)
+		expect(t, h.sessionBy(u, time.Minute, "password").do("POST", ep, map[string]string{}), 200)
 	}
 }
 
@@ -181,7 +181,7 @@ func TestOIDCLinkNeedsFreshLiveSession(t *testing.T) {
 
 	hash := h.srv.keys.HashToken("link-session")
 	now := time.Now()
-	if err := h.store.CreateSession(ctx, &store.Session{IDHash: hash, UserID: u.ID, CreatedAt: now, LastSeenAt: now,
+	if err := h.store.CreateSession(ctx, &store.Session{IDHash: hash, UserID: u.ID, CreatedAt: now, AuthAt: now, LastSeenAt: now,
 		ExpiresAt: now.Add(time.Hour), AuthMethod: "password"}); err != nil {
 		t.Fatal(err)
 	}
@@ -216,18 +216,23 @@ func TestLastFactorRemoval(t *testing.T) {
 	if me := decode[map[string]any](t, c.do("GET", "/api/me", nil)); me["restricted"] != false {
 		t.Fatalf("me = %v", me)
 	}
+	other := h.session(u, 0) // the same user somewhere else
+	mine := h.srv.keys.HashToken(c.cookies["fb_session"].Value)
 	// TOTP is the only factor of an account that needs one: it stays.
-	if err := h.store.DisableTOTP(ctx, u.ID, true); !errors.Is(err, store.ErrLastLogin) {
+	if err := h.store.DisableTOTP(ctx, u.ID, true, mine); !errors.Is(err, store.ErrLastLogin) {
 		t.Fatalf("DisableTOTP(keepOne) = %v", err)
 	}
-	// Where none is required (or an admin resets them), the session is no
-	// longer one that presented a factor.
-	if err := h.store.DisableTOTP(ctx, u.ID, false); err != nil {
+	expect(t, other.do("GET", "/api/me", nil), 200)
+	// Where none is required, the session that asked is no longer one that
+	// presented a factor, and the account being easier to get into now, the
+	// user's other sessions end.
+	if err := h.store.DisableTOTP(ctx, u.ID, false, mine); err != nil {
 		t.Fatal(err)
 	}
 	if me := decode[map[string]any](t, c.do("GET", "/api/me", nil)); me["restricted"] != true {
 		t.Fatalf("after the last factor went: %v", me)
 	}
+	expect(t, other.do("GET", "/api/me", nil), 401)
 }
 
 // An account whose password an administrator chose can do nothing but

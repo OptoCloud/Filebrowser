@@ -78,7 +78,7 @@ func (s *Server) handleInviteAccept(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit.LogUser(ctx, &user.ID, audit.InviteAccepted, user.Username, map[string]any{"invite_id": inv.ID})
-	if s.startSession(w, r, user.ID, "invite", false) {
+	if s.startSession(w, r, user, "invite", false) {
 		httpx.OK(w)
 	}
 }

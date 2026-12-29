@@ -44,6 +44,50 @@ shared library (`media:read`) are both just grants.
 TOTP is mandatory for admins and for anyone with a write grant (they can upload
 and create shares). Such users get a restricted session until they enroll.
 
+## Recent login and account recovery
+
+A session remembers when its user logged in, and keeps that time when it is
+replaced (after a password change, or when a second factor is enrolled).
+Whatever would outlive the session or weaken the account needs a login from the
+last 15 minutes: adding or removing a passkey, security key or single sign-on
+account, setting up the authenticator app, making an API token or a webhook,
+turning session binding off and, for admins, creating an invite, an account with
+a password or an admin, promoting a user, enabling a disabled admin, and
+resetting or unlinking another user's sign-in methods. On an account with a
+second factor, changing the password takes that factor too (at a recent login,
+or as a code).
+
+Taking an account back ends what an intruder may have left on it, in one step,
+and says how many of each (in the answer, the audit log and the command's
+output):
+
+| Action | Sessions, logins in progress | API tokens | Invites the user made | Single sign-on accounts | Second factors |
+|---|---|---|---|---|---|
+| Change password, "Log out everywhere" | ended | revoked | deleted | unlinked if asked | kept |
+| `user reset-password`, admin or `user reset-totp` | ended | revoked | deleted | unlinked | `reset-totp`: removed |
+| Disable (admin or `user disable`) | ended | revoked | deleted | kept | kept |
+| Demote from admin | ended | kept | deleted | kept | kept |
+| Delete | ended | deleted | deleted | deleted | deleted |
+
+Share links and webhooks are counted and stay, unless the reset is run with
+`-revoke-shares` / `-disable-webhooks` (`revoke_shares` / `disable_webhooks` for
+the admin's reset). API tokens are refused while the account's password has to
+be replaced (`reset-password -must-change`). An invite works only while the
+admin who made it exists, is enabled and is still an admin. After a reset of the
+second factors the first new one is set up after a login with the password, not
+through a login provider; an account that has no password is left with no way in
+until it gets one from `user reset-password`.
+
+`filebrowser user oidc-list <name>` shows the single sign-on accounts linked to
+a user and `user oidc-unlink <name> -issuer <i> -subject <s> | -all` removes
+them, as do `GET /api/admin/users/{id}/oidc` and
+`POST /api/admin/users/{id}/oidc/unlink` for an admin.
+
+The upgrade that brings this in applies it to what is already there: existing
+sessions do not count as recently logged in, unused invites whose creator is not
+an enabled admin are deleted, and the API tokens of disabled accounts are
+revoked.
+
 ## API tokens
 
 For scripts and other software, a user makes API tokens under Settings. A token
@@ -51,6 +95,7 @@ works in the folders chosen for it and for what it was allowed (`read`,
 `upload`, `modify`, `share`), optionally only from given addresses and until an
 expiry. It is never more than its user's own access, follows that access as it
 changes, and cannot sign in, reach the admin pages or change the account. It is
+revoked when the account is taken back (see above), and it is
 sent as `Authorization: Bearer fbt_...` to the same `/api` the web UI uses
 (listing, download, zip, search, resumable tus uploads, rename, move, delete,
 shares), and to two endpoints for clients that cannot speak tus:

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"filebrowser/internal/auth"
+	"filebrowser/internal/store"
 )
 
 // pendingLogins holds password-verified logins awaiting a TOTP code.
@@ -15,19 +16,29 @@ type pendingLogins struct {
 }
 
 type pendingLogin struct {
-	userID   int64
+	userID int64
+	// epoch is the user's AuthEpoch when the first factor was accepted.
+	epoch    int64
 	method   string
 	expires  time.Time
 	attempts int
 }
 
+// stands reports whether the login may still be completed for u: the
+// password or identity it started with has not been taken back since (a
+// password change, a reset, "log out everywhere"), by this process or by the
+// command line.
+func (pl *pendingLogin) stands(u *store.User) bool {
+	return pl.userID == u.ID && pl.epoch == u.AuthEpoch && !u.Disabled
+}
+
 func newPendingLogins() *pendingLogins { return &pendingLogins{m: map[string]*pendingLogin{}} }
 
-func (p *pendingLogins) add(userID int64, method string) string {
+func (p *pendingLogins) add(u *store.User, method string) string {
 	tok := auth.NewToken(24)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.m[tok] = &pendingLogin{userID: userID, method: method, expires: time.Now().Add(5 * time.Minute)}
+	p.m[tok] = &pendingLogin{userID: u.ID, epoch: u.AuthEpoch, method: method, expires: time.Now().Add(5 * time.Minute)}
 	return tok
 }
 

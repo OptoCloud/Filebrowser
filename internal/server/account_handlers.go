@@ -77,40 +77,66 @@ func (s *Server) handleSessionBinding(w http.ResponseWriter, r *http.Request) {
 	httpx.OK(w)
 }
 
+// handleChangePassword sets a new password. It is also how a user takes the
+// account back from someone who knows the old one, so it ends what that
+// person may hold: every session (this client gets a new one), API tokens,
+// invites, logins in progress and, if asked, linked login-provider identities.
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Current string `json:"current"`
 		Code    string `json:"code"`
 		New     string `json:"new"`
+		// UnlinkOIDC also unlinks the login-provider identities.
+		UnlinkOIDC bool `json:"unlink_oidc"`
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
 	}
 	ctx := r.Context()
 	id := httpx.IdentityFrom(ctx)
+	totp, keys, err := s.secondFactors(ctx, id.User)
+	if err != nil {
+		httpx.InternalError(w, r, err)
+		return
+	}
 	guess := s.loginBackoff.Slot(userKey("pw", id.User.ID))
 	if d := auth.Reserve(time.Now(), guess); d > 0 {
 		retryAfter(w, d)
 		return
 	}
-	if id.User.PasswordHash != "" && !auth.VerifyPassword(id.User.PasswordHash, req.Current) {
+	first := id.User.PasswordHash == ""
+	if !first && !auth.VerifyPassword(id.User.PasswordHash, req.Current) {
 		httpx.Error(w, http.StatusUnauthorized, "current password is wrong")
 		return
 	}
-	// A first password (OIDC-only account) is a new long-lived credential:
-	// require a second factor or a fresh login, not just a session.
-	if id.User.PasswordHash == "" {
-		switch {
-		case id.User.TOTPEnabled():
-			if !s.verifyTOTP(r, id.User, req.Code) {
-				httpx.Error(w, http.StatusUnauthorized, "invalid authenticator code")
-				return
-			}
-		case time.Since(id.Session.CreatedAt) > 10*time.Minute:
-			guess.Refund() // nothing was guessed
-			httpx.ErrorCode(w, http.StatusUnauthorized, "reauth_required", "log in again to set a password")
+	// The password is one factor of two. On an account with a second factor
+	// the old password alone does not replace it, or a copied session and a
+	// known password would be enough to take the account from its owner: it
+	// takes the second factor as well, shown at a recent login or as a code
+	// now. A first password (OIDC-only account) is a new long-lived
+	// credential: it takes a code, or a recent login where there is none.
+	recent := freshSession(id.Session) && id.Session.MFA
+	reauth := func(what string) {
+		guess.Refund() // nothing was guessed
+		httpx.ErrorCode(w, http.StatusUnauthorized, "reauth_required", "for your security, log out and log in again to "+what)
+	}
+	switch {
+	case totp && (first || !recent):
+		if req.Code == "" {
+			guess.Refund()
+			httpx.ErrorCode(w, http.StatusUnauthorized, "totp_required", "enter the code from your authenticator app")
 			return
 		}
+		if !s.verifyTOTP(r, id.User, req.Code) {
+			httpx.Error(w, http.StatusUnauthorized, "invalid authenticator code")
+			return
+		}
+	case first && time.Since(id.Session.AuthAt) > 10*time.Minute:
+		reauth("set a password")
+		return
+	case !first && keys > 0 && !recent:
+		reauth("change your password")
+		return
 	}
 	guess.Refund()
 	if err := s.passwords.Check(ctx, req.New, id.User.Username); err != nil {
@@ -122,15 +148,16 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		httpx.InternalError(w, r, err)
 		return
 	}
-	if err := s.store.SetPassword(ctx, id.User.ID, hash, false); err != nil {
+	rev, err := s.store.Recover(ctx, id.User.ID, store.Recovery{Password: &hash, Revoke: selfRecovery(req.UnlinkOIDC)}, time.Now())
+	if err != nil {
 		httpx.InternalError(w, r, err)
 		return
 	}
-	if !s.rotateSessions(w, r, id, id.Session.MFA) {
+	if !s.renewSession(w, r, id, rev.AuthEpoch, id.Session.MFA) {
 		return
 	}
-	s.audit.Log(ctx, audit.PasswordChanged, id.User.Username, nil)
-	httpx.OK(w)
+	s.audit.Log(ctx, audit.PasswordChanged, id.User.Username, map[string]any{"revoked": rev})
+	httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": rev})
 }
 
 type sessionView struct {

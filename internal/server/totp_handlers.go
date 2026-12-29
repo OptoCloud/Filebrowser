@@ -53,7 +53,7 @@ func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, err := s.store.UserByID(ctx, pl.userID)
-	if err != nil || user.Disabled {
+	if err != nil || !pl.stands(user) {
 		guess.Refund()
 		s.pending.done(req.Token)
 		httpx.ErrorCode(w, http.StatusUnauthorized, "login_expired", "login expired, start again")
@@ -67,7 +67,7 @@ func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 	guess.Reset()
 	s.pending.done(req.Token)
 	auth.ClearCookie(w, s.pendingCookie(), s.sessions.Secure, http.SameSiteStrictMode)
-	if !s.startSession(w, r, user.ID, pl.method, true) {
+	if !s.startSessionAt(w, r, user.ID, pl.epoch, pl.method, true) {
 		return
 	}
 	s.audit.LogUser(ctx, &user.ID, audit.LoginOK, user.Username, map[string]any{"method": pl.method, "totp": true})
@@ -80,7 +80,7 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusConflict, "two-factor authentication is already enabled")
 		return
 	}
-	if !requireFreshLogin(w, id) {
+	if !requireFreshLogin(w, id) || !s.mayEnrollFirstFactor(w, r, id) {
 		return
 	}
 	secret := auth.NewTOTPSecret()
@@ -118,6 +118,9 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(id.User.TOTPPending) == 0 {
 		httpx.Error(w, http.StatusBadRequest, "start setup first")
+		return
+	}
+	if !s.mayEnrollFirstFactor(w, r, id) {
 		return
 	}
 	secret, err := s.keys.Decrypt(id.User.TOTPPending, totpAD(id.User.ID))
@@ -188,7 +191,7 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code.Reset()
-	if err := s.store.DisableTOTP(ctx, id.User.ID, requiresTOTP(id)); errors.Is(err, store.ErrLastLogin) {
+	if err := s.store.DisableTOTP(ctx, id.User.ID, requiresTOTP(id), id.Session.IDHash); errors.Is(err, store.ErrLastLogin) {
 		// A key removed since the check above: TOTP is now the last factor.
 		httpx.Error(w, http.StatusForbidden, "two-factor authentication is required for your account: add a security key first")
 		return

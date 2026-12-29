@@ -33,8 +33,16 @@ func (s *Store) CreateInvite(ctx context.Context, inv *Invite) error {
 		inv.TokenHash, inv.Role, inv.GrantPath, inv.GrantPerm, inv.CreatedBy, inv.ExpiresAt, inv.MFAExempt).Scan(&inv.ID, &inv.CreatedAt)
 }
 
+// An invite stands on the administrator who made it: it makes accounts only
+// while that user exists, is enabled and is still an administrator. Demoting,
+// disabling or deleting them deletes their unredeemed invites (see Recover
+// and DeleteUser); these conditions hold for any that are left even so.
+const inviteCreatorOK = `role = 'admin' AND NOT disabled`
+
+// InviteByTokenHash finds an invite whose creator may still invite.
 func (s *Store) InviteByTokenHash(ctx context.Context, hash []byte) (*Invite, error) {
-	return queryOne[Invite](ctx, s, `SELECT `+inviteCols+` FROM invites WHERE token_hash = $1`, hash)
+	return queryOne[Invite](ctx, s, `SELECT `+inviteCols+` FROM invites i WHERE token_hash = $1
+		AND EXISTS (SELECT 1 FROM users WHERE id = i.created_by AND `+inviteCreatorOK+`)`, hash)
 }
 
 func (s *Store) Invites(ctx context.Context) ([]*Invite, error) {
@@ -45,13 +53,30 @@ func (s *Store) DeleteInvite(ctx context.Context, id int64) error {
 	return affected(s.pool.Exec(ctx, `DELETE FROM invites WHERE id = $1`, id))
 }
 
-// AcceptInvite creates the user (and grant) and marks the invite used, atomically.
+// AcceptInvite creates the user (and grant) and marks the invite used,
+// atomically. It returns ErrNotFound for an invite that is used or expired,
+// or whose creator may no longer invite.
 func (s *Store) AcceptInvite(ctx context.Context, inviteID int64, username, passwordHash string, now time.Time) (*User, error) {
 	var user *User
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// The creator is checked under a lock on their row, taken before the
+		// invite's as Recover and DeleteUser do: demoting, disabling or
+		// deleting them either waits for this to finish or is seen here.
+		var creator *int64
+		if err := tx.QueryRow(ctx, `SELECT created_by FROM invites WHERE id = $1`, inviteID).Scan(&creator); err != nil {
+			return notFound(err)
+		}
+		if creator == nil {
+			return ErrNotFound
+		}
+		var one int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM users WHERE id = $1 AND `+inviteCreatorOK+` FOR SHARE`, *creator).
+			Scan(&one); err != nil {
+			return notFound(err)
+		}
 		var inv Invite
 		err := tx.QueryRow(ctx, `SELECT role, grant_path, grant_perm, mfa_exempt FROM invites
-			WHERE id = $1 AND used_at IS NULL AND expires_at > $2 FOR UPDATE`, inviteID, now).
+			WHERE id = $1 AND created_by = $3 AND used_at IS NULL AND expires_at > $2 FOR UPDATE`, inviteID, now, *creator).
 			Scan(&inv.Role, &inv.GrantPath, &inv.GrantPerm, &inv.MFAExempt)
 		if err != nil {
 			return notFound(err)

@@ -56,6 +56,26 @@ export interface Me {
   usage_bytes?: number;
 }
 
+/**
+ * What taking an account back (a new password, "log out everywhere", a reset)
+ * ended, and what it left in place to be looked through.
+ */
+export interface Revoked {
+  sessions: number;
+  tokens: number;
+  invites: number;
+  oidc_identities: number;
+  totp: boolean;
+  keys: number;
+  shares: number;
+  webhooks: number;
+  oidc_identities_left: number;
+  shares_left: number;
+  webhooks_left: number;
+  /** The account is left with no password and no linked sign-on account. */
+  no_login: boolean;
+}
+
 /** A registered security key or passkey. */
 export interface WebAuthnKey {
   id: string;

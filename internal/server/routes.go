@@ -104,6 +104,8 @@ func (s *Server) routes() {
 	s.handle("DELETE /api/admin/users/{id}", s.handleAdminDeleteUser, adminOnly())
 	s.handle("PUT /api/admin/users/{id}/grants", s.handleAdminSetGrants, adminOnly())
 	s.handle("POST /api/admin/users/{id}/reset-totp", s.handleAdminResetTOTP, adminOnly())
+	s.handle("GET /api/admin/users/{id}/oidc", s.handleAdminUserOIDC, adminOnly())
+	s.handle("POST /api/admin/users/{id}/oidc/unlink", s.handleAdminUnlinkOIDC, adminOnly())
 	s.handle("GET /api/admin/sessions", s.handleAdminSessions, adminOnly())
 	s.handle("DELETE /api/admin/sessions/{id}", s.handleAdminDeleteSession, adminOnly())
 	s.handle("GET /api/admin/invites", s.handleAdminInvites, adminOnly())

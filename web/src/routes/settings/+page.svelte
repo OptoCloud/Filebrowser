@@ -2,9 +2,11 @@
   import { goto, invalidate, invalidateAll } from '$app/navigation';
   import { page } from '$app/state';
   import { resolve } from '$app/paths';
-  import { del, errorMessage, logout, post } from '#lib/api.js';
+  import { del, errorMessage, post } from '#lib/api.js';
   import { formatDate, formatSize } from '#lib/format.js';
-  import type { Session } from '#lib/types.js';
+  import { describeRevoked } from '#lib/recovery.js';
+  import type { Revoked, Session } from '#lib/types.js';
+  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import TokensCard from '#lib/components/TokensCard.svelte';
   import WebhooksCard from '#lib/components/WebhooksCard.svelte';
@@ -39,6 +41,9 @@
   let pw2 = $state('');
   let pwMsg = $state('');
   let pwErr = $state('');
+  // Unlinking the single sign-on accounts with the password change (or with
+  // "log out everywhere") is for when someone else may have had the account.
+  let pwUnlink = $state(false);
 
   // Linking starts with a request of ours, which answers with the provider's
   // sign-in page to go to.
@@ -70,9 +75,16 @@
       return;
     }
     try {
-      await post('/api/me/password', { current, code: pwCode, new: pw1 });
+      const r = await post<{ revoked: Revoked }>('/api/me/password', {
+        current,
+        code: pwCode.replace(/\s/g, ''),
+        new: pw1,
+        unlink_oidc: pwUnlink,
+      });
       current = pwCode = pw1 = pw2 = '';
-      pwMsg = 'Password changed. Other sessions were logged out.';
+      pwUnlink = false;
+      // This session was replaced, not ended.
+      pwMsg = `Password changed. ${describeRevoked(r.revoked, 1)}`.trim();
       // Reloads the account and the session list.
       await invalidateAll();
     } catch (x) {
@@ -117,6 +129,22 @@
       revokeErr = errorMessage(x);
     }
     void invalidate('app:sessions');
+  }
+
+  // "Log out everywhere" ends more than the sessions (see the dialog).
+  let logoutOpen = $state(false);
+  let logoutUnlink = $state(false);
+
+  async function logoutEverywhere() {
+    logoutOpen = false;
+    revokeErr = '';
+    try {
+      await post('/api/auth/logout-all', { unlink_oidc: logoutUnlink });
+    } catch (x) {
+      revokeErr = errorMessage(x);
+      return;
+    }
+    await goto(resolve('/login'), { invalidateAll: true });
   }
 
   async function unlink(issuer: string, subject: string) {
@@ -180,6 +208,16 @@
               required
             />
           </label>
+          {#if me.totp_enabled}
+            <label class="field">
+              Authenticator code (needed unless you logged in within the last 15 minutes)<input
+                bind:value={pwCode}
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                maxlength="8"
+              />
+            </label>
+          {/if}
         {:else if me.totp_enabled}
           <label class="field">
             Authenticator code<input
@@ -214,6 +252,19 @@
             minlength="10"
           />
         </label>
+        {#if me.oidc?.length}
+          <label class="inline small">
+            <input type="checkbox" bind:checked={pwUnlink} />
+            Also unlink my single sign-on accounts ({me.oidc.length}). Do this if someone else may
+            have had access to your account.
+          </label>
+        {/if}
+        <p class="small muted">
+          A new password logs out your other sessions and revokes your API tokens{me.user.role ===
+          'admin'
+            ? ' and the invites you created that nobody has used yet'
+            : ''}.
+        </p>
         {#if pwErr}<div class="error" role="alert">{pwErr}</div>{/if}
         {#if pwMsg}<div class="notice">{pwMsg}</div>{/if}
         <button class="primary">Save password</button>
@@ -285,7 +336,7 @@
       <div class="row">
         <h2 class="first">Sessions</h2>
         <span class="spacer"></span>
-        <button class="small danger" onclick={() => logout('/api/auth/logout-all')}>
+        <button class="small danger" onclick={() => ((logoutUnlink = false), (logoutOpen = true))}>
           Log out everywhere
         </button>
       </div>
@@ -322,6 +373,29 @@
       </ul>
     </div>
   </div>
+{/if}
+
+{#if logoutOpen && me}
+  <ConfirmDialog
+    title="Log out everywhere?"
+    confirmLabel="Log out everywhere"
+    onconfirm={logoutEverywhere}
+    onclose={() => (logoutOpen = false)}
+  >
+    <p>
+      This ends every session of your account, this one included, and revokes your API tokens{me
+        .user.role === 'admin'
+        ? ' and the invites you created that nobody has used yet'
+        : ''}. If someone else may have had access to your account, change your password as well.
+    </p>
+    {#if me.has_password && me.oidc?.length}
+      <label class="inline small">
+        <input type="checkbox" bind:checked={logoutUnlink} />
+        Also unlink my single sign-on accounts ({me.oidc.length}); you then log in with your
+        password.
+      </label>
+    {/if}
+  </ConfirmDialog>
 {/if}
 
 {#if disableOpen && me}

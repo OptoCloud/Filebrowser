@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/term"
 
@@ -52,6 +53,10 @@ func userCmd(ctx context.Context, cfg config.Config, st *store.Store, args []str
 		return c.mfa(rest)
 	case "disable", "enable":
 		return c.setDisabled(sub, rest)
+	case "oidc-list":
+		return c.oidcList(rest)
+	case "oidc-unlink":
+		return c.oidcUnlink(rest)
 	}
 	return fmt.Errorf("unknown user subcommand %q", sub)
 }
@@ -84,10 +89,83 @@ func (c *userCLI) newPasswordHash(fromStdin bool, name string) (string, error) {
 	return auth.HashPassword(pw)
 }
 
-// endSessions logs the user out everywhere and says how many sessions that were.
-func (c *userCLI) endSessions(u *store.User) int64 {
-	n, _ := c.st.DeleteUserSessions(c.ctx, u.ID, nil)
-	return n
+// recoveryFlags are the flags of the commands that take an account back:
+// share links and webhooks do not give access to the account, so they stay
+// unless asked.
+type recoveryFlags struct {
+	shares, webhooks *bool
+}
+
+func addRecoveryFlags(fs *flag.FlagSet) recoveryFlags {
+	return recoveryFlags{
+		shares:   fs.Bool("revoke-shares", false, "also revoke the user's share links"),
+		webhooks: fs.Bool("disable-webhooks", false, "also disable the user's webhooks"),
+	}
+}
+
+// reset is what "reset-password" and "reset-totp" revoke: every way in to
+// the account that the new password or second factor would not close.
+func (f recoveryFlags) reset() store.Revoke {
+	rv := store.RevokeAccess
+	rv.OIDC, rv.Shares, rv.Webhooks = true, *f.shares, *f.webhooks
+	return rv
+}
+
+// printRevoked says what a recovery took away and what it left to look at.
+// flags says the command takes the recovery flags, which are then named.
+func printRevoked(u *store.User, rv store.Revoke, r *store.Revoked, flags bool) {
+	hint := func(flag string) string {
+		if !flags {
+			return ""
+		}
+		return " (" + flag + ")"
+	}
+	parts := []string{plural(r.Sessions, "session"), plural(r.Tokens, "API token"), plural(r.Invites, "unredeemed invite")}
+	if rv.OIDC {
+		parts = append(parts, plural(r.OIDC, "linked sign-in identity"))
+	}
+	if rv.SecondFactors {
+		totp := "no authenticator app"
+		if r.TOTP {
+			totp = "the authenticator app"
+		}
+		parts = append(parts, totp, plural(r.Keys, "security key"))
+	}
+	if rv.Shares {
+		parts = append(parts, plural(r.Shares, "share link"))
+	}
+	if rv.Webhooks {
+		parts = append(parts, plural(r.Webhooks, "webhook"))
+	}
+	fmt.Printf("revoked: %s\n", strings.Join(parts, ", "))
+	var left []string
+	if !rv.OIDC && r.OIDCLeft > 0 {
+		left = append(left, plural(r.OIDCLeft, "linked sign-in identity")+" (see: user oidc-list "+u.Username+")")
+	}
+	if r.SharesLeft > 0 {
+		left = append(left, plural(r.SharesLeft, "share link")+hint("-revoke-shares"))
+	}
+	if r.WebhooksLeft > 0 {
+		left = append(left, plural(r.WebhooksLeft, "webhook")+hint("-disable-webhooks"))
+	}
+	if len(left) > 0 {
+		fmt.Printf("still in place: %s\n", strings.Join(left, ", "))
+	}
+	if r.NoLogin {
+		fmt.Printf("note: %s has no password and no linked sign-in identity left; set one with: user reset-password %s\n",
+			u.Username, u.Username)
+	}
+}
+
+// plural is "1 session", "2 sessions", "2 linked sign-in identities".
+func plural(n int64, what string) string {
+	if n != 1 {
+		if strings.HasSuffix(what, "y") {
+			what = strings.TrimSuffix(what, "y") + "ie"
+		}
+		what += "s"
+	}
+	return fmt.Sprintf("%d %s", n, what)
 }
 
 const (
@@ -127,6 +205,9 @@ func (c *userCLI) list() error {
 		}
 		if u.MFAExempt {
 			flags += " mfa-exempt"
+		}
+		if ids, _ := c.st.OIDCIdentities(c.ctx, u.ID); len(ids) > 0 {
+			flags += fmt.Sprintf(" oidc=%d", len(ids))
 		}
 		fmt.Printf("%-20s %-6s%s grants=%v\n", u.Username, u.Role, flags, g)
 	}
@@ -187,10 +268,14 @@ func (c *userCLI) add(args []string) error {
 	return nil
 }
 
+// resetPassword gives the account a new password and takes away every other
+// way in to it: whoever knew the old password may have left a session, an
+// API token, a linked sign-in identity or an invite behind.
 func (c *userCLI) resetPassword(args []string) error {
 	fs := flag.NewFlagSet("user reset-password", flag.ExitOnError)
 	stdin := fs.Bool("password-stdin", false, "read the password from stdin")
 	mustChange := fs.Bool("must-change", false, "make the user choose a new password at the next login")
+	also := addRecoveryFlags(fs)
 	u, err := c.named(fs, args)
 	if err != nil {
 		return err
@@ -199,26 +284,36 @@ func (c *userCLI) resetPassword(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.st.SetPassword(c.ctx, u.ID, hash, *mustChange); err != nil {
-		return err
-	}
-	n := c.endSessions(u)
-	c.log("user reset-password", u.Username, nil)
-	fmt.Printf("password reset for %s; %d sessions revoked\n", u.Username, n)
-	return nil
-}
-
-func (c *userCLI) resetTOTP(args []string) error {
-	u, err := c.named(flag.NewFlagSet("user reset-totp", flag.ExitOnError), args)
+	rv := also.reset()
+	r, err := c.st.Recover(c.ctx, u.ID, store.Recovery{Password: &hash, MustChange: *mustChange, Revoke: rv}, time.Now())
 	if err != nil {
 		return err
 	}
-	if err := c.st.ResetSecondFactors(c.ctx, u.ID); err != nil {
+	c.log("user reset-password", u.Username, map[string]any{"must_change": *mustChange, "revoked": r})
+	fmt.Printf("password reset for %s\n", u.Username)
+	printRevoked(u, rv, r, true)
+	return nil
+}
+
+// resetTOTP removes the second factors and, as resetPassword does, every
+// other way in: a linked sign-in identity would otherwise log straight in to
+// the account that now has no second factor.
+func (c *userCLI) resetTOTP(args []string) error {
+	fs := flag.NewFlagSet("user reset-totp", flag.ExitOnError)
+	also := addRecoveryFlags(fs)
+	u, err := c.named(fs, args)
+	if err != nil {
 		return err
 	}
-	n := c.endSessions(u)
-	c.log("user reset-totp", u.Username, nil)
-	fmt.Printf("two-factor reset for %s; %d sessions revoked\n", u.Username, n)
+	rv := also.reset()
+	rv.SecondFactors = true
+	r, err := c.st.Recover(c.ctx, u.ID, store.Recovery{Revoke: rv}, time.Now())
+	if err != nil {
+		return err
+	}
+	c.log("user reset-totp", u.Username, map[string]any{"revoked": r})
+	fmt.Printf("two-factor reset for %s\n", u.Username)
+	printRevoked(u, rv, r, true)
 	return nil
 }
 
@@ -275,21 +370,98 @@ func (c *userCLI) mfa(args []string) error {
 	return nil
 }
 
-// setDisabled is "user disable" and "user enable"; a disabled user is logged out.
+// setDisabled is "user disable" and "user enable". A disabled user is logged
+// out and loses their API tokens and unredeemed invites, which would
+// otherwise work again when the account is enabled. The password, second
+// factors and linked sign-in identities stay: they cannot be used meanwhile.
 func (c *userCLI) setDisabled(sub string, args []string) error {
 	u, err := c.named(flag.NewFlagSet("user "+sub, flag.ExitOnError), args)
 	if err != nil {
 		return err
 	}
 	disabled := sub == "disable"
-	if err := c.st.UpdateUser(c.ctx, u.ID, store.UserUpdate{Disabled: &disabled}); err != nil {
+	rec := store.Recovery{Update: &store.UserUpdate{Disabled: &disabled}}
+	if disabled {
+		rec.Revoke = store.RevokeAccess
+	}
+	r, err := c.st.Recover(c.ctx, u.ID, rec, time.Now())
+	if err != nil {
 		return err
 	}
-	if disabled {
-		c.endSessions(u)
+	if !disabled {
+		c.log("user "+sub, u.Username, nil)
+		fmt.Printf("%sd %s\n", sub, u.Username)
+		return nil
 	}
-	c.log("user "+sub, u.Username, nil)
+	c.log("user "+sub, u.Username, map[string]any{"revoked": r})
 	fmt.Printf("%sd %s\n", sub, u.Username)
+	printRevoked(u, rec.Revoke, r, false)
+	return nil
+}
+
+// oidcList shows the sign-in identities linked to a user. Only the user sees
+// them in the web interface, and one that someone else linked is a way in to
+// the account.
+func (c *userCLI) oidcList(args []string) error {
+	u, err := c.named(flag.NewFlagSet("user oidc-list", flag.ExitOnError), args)
+	if err != nil {
+		return err
+	}
+	ids, err := c.st.OIDCIdentities(c.ctx, u.ID)
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		fmt.Printf("%s has no linked sign-in identities\n", u.Username)
+		return nil
+	}
+	for _, id := range ids {
+		fmt.Printf("%s  issuer=%s subject=%s\n", id.CreatedAt.UTC().Format(time.RFC3339), id.Issuer, id.Subject)
+	}
+	return nil
+}
+
+// oidcUnlink unlinks one sign-in identity of a user, or all of them, and
+// ends the sessions that were started through one.
+func (c *userCLI) oidcUnlink(args []string) error {
+	fs := flag.NewFlagSet("user oidc-unlink", flag.ExitOnError)
+	issuer := fs.String("issuer", "", "issuer of the identity to unlink")
+	subject := fs.String("subject", "", "subject of the identity to unlink")
+	all := fs.Bool("all", false, "unlink every identity of the user")
+	u, err := c.named(fs, args)
+	if err != nil {
+		return err
+	}
+	if *all == (*issuer != "" || *subject != "") || !*all && (*issuer == "" || *subject == "") {
+		return errors.New("usage: user oidc-unlink <name> -issuer <issuer> -subject <subject> | -all")
+	}
+	var unlinked, sessions int64
+	if *all {
+		r, err := c.st.Recover(c.ctx, u.ID, store.Recovery{Revoke: store.Revoke{Sessions: true, OIDC: true}}, time.Now())
+		if err != nil {
+			return err
+		}
+		unlinked, sessions = r.OIDC, r.Sessions
+	} else {
+		if sessions, err = c.st.UnlinkOIDC(c.ctx, u.ID, *issuer, *subject, false, nil); errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("%s has no such identity (see: user oidc-list %s)", u.Username, u.Username)
+		} else if err != nil {
+			return err
+		}
+		unlinked = 1
+	}
+	left, err := c.st.OIDCIdentities(c.ctx, u.ID)
+	if err != nil {
+		return err
+	}
+	c.log("user oidc-unlink", u.Username, map[string]any{"issuer": *issuer, "subject": *subject, "all": *all,
+		"oidc_identities": unlinked, "sessions": sessions, "oidc_identities_left": len(left)})
+	fmt.Printf("unlinked %s of %s; %s ended, %s left\n", plural(unlinked, "sign-in identity"), u.Username,
+		plural(sessions, "session"), plural(int64(len(left)), "linked sign-in identity"))
+	if len(left) == 0 && u.PasswordHash == "" {
+		fmt.Printf("note: %s has no password and no linked sign-in identity left; set one with: user reset-password %s\n",
+			u.Username, u.Username)
+	}
 	return nil
 }
 

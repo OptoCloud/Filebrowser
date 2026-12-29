@@ -34,10 +34,18 @@ commands:
   config-example                        print an example configuration
   user add <name> [-admin] [-grant path:read|write]... [-mfa-exempt] [-password-stdin]
   user list
-  user reset-password <name> [-password-stdin]
+  user reset-password <name> [-password-stdin] [-must-change]
   user reset-totp <name>                remove TOTP and all security keys
+                                        Both resets also end the sessions, API
+                                        tokens, linked sign-in identities and
+                                        unredeemed invites of the user, and
+                                        with -revoke-shares, -disable-webhooks
+                                        the share links and webhooks.
   user grant <name> <path> read|write|none
-  user disable|enable <name>
+  user disable|enable <name>            disabling also ends the sessions, API
+                                        tokens and unredeemed invites
+  user oidc-list <name>                 show the linked sign-in identities
+  user oidc-unlink <name> -issuer <i> -subject <s> | -all
   user mfa <name> required|exempt       require two-factor login, or exempt a
                                         non-admin user from it
 

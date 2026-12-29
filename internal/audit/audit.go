@@ -47,6 +47,7 @@ const (
 	AdminUserDelete  = "admin.user_delete"
 	AdminGrants      = "admin.grants"
 	AdminResetTOTP   = "admin.reset_totp"
+	AdminOIDCUnlink  = "admin.oidc_unlink"
 	AdminSessionKill = "admin.session_revoke"
 	AdminInvite      = "admin.invite_create"
 	AdminInviteDel   = "admin.invite_delete"

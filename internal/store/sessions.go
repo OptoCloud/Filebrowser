@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type Session struct {
@@ -15,15 +17,48 @@ type Session struct {
 	UserAgent  string    `json:"user_agent"`
 	AuthMethod string    `json:"auth_method"`
 	MFA        bool      `json:"mfa"`
+	// AuthAt is when the user logged in. A session started in place of
+	// another (after a password change, say) keeps it, so unlike CreatedAt
+	// it says how recently the user proved who they are.
+	AuthAt time.Time `json:"auth_at"`
 }
 
-const sessionCols = `id_hash, user_id, created_at, last_seen_at, expires_at, ip, user_agent, auth_method, mfa`
+const sessionCols = `id_hash, user_id, created_at, last_seen_at, expires_at, ip, user_agent, auth_method, mfa, auth_at`
 
+const insertSession = `INSERT INTO sessions (` + sessionCols + `) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`
+
+func (sess *Session) values() []any {
+	return []any{sess.IDHash, sess.UserID, sess.CreatedAt, sess.LastSeenAt, sess.ExpiresAt, sess.IP, sess.UserAgent,
+		sess.AuthMethod, sess.MFA, sess.AuthAt}
+}
+
+// CreateSession stores a session as it is. AuthAt is not filled in here: a
+// session stored without one never counts as a recent login. The server
+// starts its sessions with StartSession.
 func (s *Store) CreateSession(ctx context.Context, sess *Session) error {
-	_, err := s.pool.Exec(ctx, `INSERT INTO sessions (`+sessionCols+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		sess.IDHash, sess.UserID, sess.CreatedAt, sess.LastSeenAt, sess.ExpiresAt, sess.IP, sess.UserAgent,
-		sess.AuthMethod, sess.MFA)
+	_, err := s.pool.Exec(ctx, insertSession, sess.values()...)
 	return err
+}
+
+// StartSession stores the session that a login ends in. epoch is the user's
+// AuthEpoch when the login began (when the password or the identity was
+// looked at). It returns ErrNotFound, and stores nothing, if access to the
+// account was taken back since, or the user is disabled or gone: a login
+// with the old password that was under way while the password was changed
+// must not come out with a session.
+func (s *Store) StartSession(ctx context.Context, sess *Session, epoch int64) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// The row lock puts this in order with Recover, which holds it while
+		// it ends the sessions: either this waits and then sees the new
+		// count, or Recover waits and ends this session with the others.
+		var one int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM users WHERE id = $1 AND auth_epoch = $2 AND NOT disabled FOR SHARE`,
+			sess.UserID, epoch).Scan(&one); err != nil {
+			return notFound(err)
+		}
+		_, err := tx.Exec(ctx, insertSession, sess.values()...)
+		return err
+	})
 }
 
 func (s *Store) SessionByHash(ctx context.Context, hash []byte) (*Session, error) {
@@ -72,7 +107,7 @@ func (s *Store) AllSessions(ctx context.Context) ([]*SessionWithUser, error) {
 	for rows.Next() {
 		var x SessionWithUser
 		if err := rows.Scan(&x.IDHash, &x.UserID, &x.CreatedAt, &x.LastSeenAt, &x.ExpiresAt, &x.IP,
-			&x.UserAgent, &x.AuthMethod, &x.MFA, &x.Username); err != nil {
+			&x.UserAgent, &x.AuthMethod, &x.MFA, &x.AuthAt, &x.Username); err != nil {
 			return nil, err
 		}
 		out = append(out, &x)

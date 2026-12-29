@@ -12,6 +12,11 @@ import (
 
 var ErrNoSession = errors.New("no valid session")
 
+// ErrLoginExpired reports a login that cannot end in a session any more:
+// access to the account was taken back (a new password, a reset, "log out
+// everywhere") while it was under way.
+var ErrLoginExpired = errors.New("login expired")
+
 type Sessions struct {
 	Store    *store.Store
 	Keys     *Keys
@@ -31,8 +36,30 @@ func (m *Sessions) now() time.Time {
 
 func (m *Sessions) CookieName() string { return CookieName(m.Secure, "session", "fb_session") }
 
-// Create starts a new session, replacing (rotating) any session presented in r.
-func (m *Sessions) Create(ctx context.Context, w http.ResponseWriter, r *http.Request, userID int64, method string, mfa bool, ip string) (*store.Session, error) {
+// Create starts a new session for a user who has just logged in, replacing
+// (rotating) any session presented in r. epoch is the user's AuthEpoch as it
+// was when the login began; if it has changed since, the answer is
+// ErrLoginExpired (see store.StartSession).
+func (m *Sessions) Create(ctx context.Context, w http.ResponseWriter, r *http.Request, userID, epoch int64, method string, mfa bool, ip string) (*store.Session, error) {
+	now := m.now()
+	return m.start(ctx, w, r, &store.Session{UserID: userID, AuthMethod: method, MFA: mfa, IP: ip,
+		AuthAt: now, ExpiresAt: now.Add(m.Absolute)}, epoch)
+}
+
+// Renew starts the session that takes the place of old after a change to the
+// account (a new password, a second factor enrolled). It is the same login
+// under a new identifier: it keeps the time and the method of that login and
+// its absolute timeout, so replacing a session never makes it count as
+// recently authenticated or live longer. epoch is the user's AuthEpoch that
+// the new session stands on, as for Create.
+func (m *Sessions) Renew(ctx context.Context, w http.ResponseWriter, r *http.Request, old *store.Session, epoch int64, mfa bool, ip string) (*store.Session, error) {
+	return m.start(ctx, w, r, &store.Session{UserID: old.UserID, AuthMethod: old.AuthMethod, MFA: mfa, IP: ip,
+		AuthAt: old.AuthAt, ExpiresAt: old.ExpiresAt}, epoch)
+}
+
+// start stores sess under a new identifier and sets its cookie, ending any
+// session presented in r.
+func (m *Sessions) start(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *store.Session, epoch int64) (*store.Session, error) {
 	if c, err := r.Cookie(m.CookieName()); err == nil {
 		_ = m.Store.DeleteSession(ctx, m.Keys.HashToken(c.Value))
 	}
@@ -42,18 +69,12 @@ func (m *Sessions) Create(ctx context.Context, w http.ResponseWriter, r *http.Re
 	if len(ua) > 256 {
 		ua = ua[:256]
 	}
-	sess := &store.Session{
-		IDHash:     m.Keys.HashToken(token),
-		UserID:     userID,
-		CreatedAt:  now,
-		LastSeenAt: now,
-		ExpiresAt:  now.Add(m.Absolute),
-		IP:         ip,
-		UserAgent:  ua,
-		AuthMethod: method,
-		MFA:        mfa,
-	}
-	if err := m.Store.CreateSession(ctx, sess); err != nil {
+	sess.IDHash = m.Keys.HashToken(token)
+	sess.CreatedAt, sess.LastSeenAt, sess.UserAgent = now, now, ua
+	if err := m.Store.StartSession(ctx, sess, epoch); errors.Is(err, store.ErrNotFound) {
+		m.ClearCookie(w) // the session presented, if any, has ended
+		return nil, ErrLoginExpired
+	} else if err != nil {
 		return nil, err
 	}
 	SetCookie(w, Cookie{Name: m.CookieName(), Value: token, Expires: sess.ExpiresAt, SameSite: http.SameSiteStrictMode}, m.Secure)

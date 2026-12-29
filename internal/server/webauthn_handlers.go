@@ -94,7 +94,7 @@ func (s *Server) handleLoginWebAuthnBegin(w http.ResponseWriter, r *http.Request
 		return
 	}
 	user, err := s.store.UserByID(ctx, pl.userID)
-	if err != nil || user.Disabled {
+	if err != nil || !pl.stands(user) {
 		httpx.ErrorCode(w, http.StatusUnauthorized, "login_expired", "login expired, start again")
 		return
 	}
@@ -144,7 +144,7 @@ func (s *Server) handleLoginWebAuthnFinish(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	user, err := s.store.UserByID(ctx, pl.userID)
-	if err != nil || user.Disabled {
+	if err != nil || !pl.stands(user) {
 		guess.Refund()
 		s.pending.done(c.Pending)
 		httpx.ErrorCode(w, http.StatusUnauthorized, "login_expired", "login expired, start again")
@@ -169,7 +169,7 @@ func (s *Server) handleLoginWebAuthnFinish(w http.ResponseWriter, r *http.Reques
 	guess.Reset()
 	s.pending.done(c.Pending)
 	auth.ClearCookie(w, s.pendingCookie(), s.sessions.Secure, http.SameSiteStrictMode)
-	if s.startSession(w, r, user.ID, pl.method, true) {
+	if s.startSessionAt(w, r, user.ID, pl.epoch, pl.method, true) {
 		s.audit.LogUser(ctx, &user.ID, audit.LoginOK, user.Username, map[string]any{"method": pl.method, "webauthn": true})
 		httpx.OK(w)
 	}
@@ -234,7 +234,7 @@ func (s *Server) handlePasskeyFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	// The authenticator verified the user (PIN or biometric) as well as
 	// proving possession: two factors.
-	if s.startSession(w, r, user.ID, "passkey", true) {
+	if s.startSession(w, r, user, "passkey", true) {
 		s.audit.LogUser(ctx, &user.ID, audit.LoginOK, user.Username, map[string]any{"method": "passkey"})
 		httpx.OK(w)
 	}
@@ -274,7 +274,7 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	id := httpx.IdentityFrom(r.Context())
-	if !requireFreshLogin(w, id) {
+	if !requireFreshLogin(w, id) || !s.mayEnrollFirstFactor(w, r, id) {
 		return
 	}
 	if !s.ceremonyLimit.Allow(userKey("wa", id.User.ID), time.Now()) {
@@ -323,6 +323,9 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 		httpx.Error(w, http.StatusBadRequest, "registration expired, start again")
 		return
 	}
+	if !s.mayEnrollFirstFactor(w, r, id) {
+		return
+	}
 	wu, err := s.webauthnUser(ctx, id.User)
 	if err != nil {
 		httpx.InternalError(w, r, err)
@@ -358,12 +361,17 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 func (s *Server) handleWebAuthnDelete(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := httpx.IdentityFrom(ctx)
+	// Taking a key away makes the account easier to get into: like adding
+	// one, it is not for a session that may be a copy.
+	if !requireFreshLoginTo(w, id, "remove a sign-in method") {
+		return
+	}
 	credID, err := base64.RawURLEncoding.DecodeString(r.PathValue("id"))
 	if err != nil || len(credID) == 0 || len(credID) > 1023 {
 		httpx.Error(w, http.StatusNotFound, "not found")
 		return
 	}
-	err = s.store.DeleteWebAuthnCredential(ctx, id.User.ID, credID, requiresTOTP(id))
+	err = s.store.DeleteWebAuthnCredential(ctx, id.User.ID, credID, requiresTOTP(id), id.Session.IDHash)
 	switch {
 	case errors.Is(err, store.ErrLastLogin):
 		httpx.ErrorCode(w, http.StatusConflict, "last_second_factor",

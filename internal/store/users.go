@@ -27,6 +27,9 @@ type User struct {
 	// SessionBinding ends the user's sessions when they are used from
 	// another browser or network than they were started from.
 	SessionBinding bool `json:"session_binding"`
+	// AuthEpoch counts the times access to the account was taken back (see
+	// Recover). A login in progress that started under an earlier count is void.
+	AuthEpoch int64 `json:"-"`
 }
 
 func (u *User) IsAdmin() bool     { return u.Role == "admin" }
@@ -37,12 +40,12 @@ type Grant struct {
 	Permission string `json:"permission"` // read or write
 }
 
-const userCols = `id, username, password_hash, role, quota_bytes, totp_secret, totp_pending, totp_last_step, created_at, disabled, mfa_exempt, must_change_password, session_binding`
+const userCols = `id, username, password_hash, role, quota_bytes, totp_secret, totp_pending, totp_last_step, created_at, disabled, mfa_exempt, must_change_password, session_binding, auth_epoch`
 
 func scanUser(row pgx.Row) (*User, error) {
 	var u User
 	err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.QuotaBytes,
-		&u.TOTPSecret, &u.TOTPPending, &u.TOTPLastStep, &u.CreatedAt, &u.Disabled, &u.MFAExempt, &u.MustChangePassword, &u.SessionBinding)
+		&u.TOTPSecret, &u.TOTPPending, &u.TOTPLastStep, &u.CreatedAt, &u.Disabled, &u.MFAExempt, &u.MustChangePassword, &u.SessionBinding, &u.AuthEpoch)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -97,13 +100,17 @@ type UserUpdate struct {
 	MFAExempt  *bool
 }
 
+const updateUserSQL = `UPDATE users SET
+	role = COALESCE($2, role),
+	quota_bytes = COALESCE($3, quota_bytes),
+	disabled = COALESCE($4, disabled),
+	mfa_exempt = COALESCE($5, mfa_exempt)
+	WHERE id = $1`
+
+// UpdateUser changes the account and nothing else. Demoting or disabling a
+// user also takes things from them: that goes through Recover.
 func (s *Store) UpdateUser(ctx context.Context, id int64, up UserUpdate) error {
-	return affected(s.pool.Exec(ctx, `UPDATE users SET
-		role = COALESCE($2, role),
-		quota_bytes = COALESCE($3, quota_bytes),
-		disabled = COALESCE($4, disabled),
-		mfa_exempt = COALESCE($5, mfa_exempt)
-		WHERE id = $1`, id, up.Role, up.QuotaBytes, up.Disabled, up.MFAExempt))
+	return affected(s.pool.Exec(ctx, updateUserSQL, id, up.Role, up.QuotaBytes, up.Disabled, up.MFAExempt))
 }
 
 func (s *Store) SetSessionBinding(ctx context.Context, id int64, on bool) error {
@@ -111,14 +118,34 @@ func (s *Store) SetSessionBinding(ctx context.Context, id int64, on bool) error 
 }
 
 // SetPassword stores a new password hash. mustChange says the password was
-// chosen for the user, who has to replace it at the next login.
+// chosen for the user, who has to replace it at the next login. It is for an
+// account being made; replacing a password that was in use goes through
+// Recover, which also ends what the old one gave access to.
 func (s *Store) SetPassword(ctx context.Context, id int64, hash string, mustChange bool) error {
 	return affected(s.pool.Exec(ctx, `UPDATE users SET password_hash = $2, must_change_password = $3 WHERE id = $1`,
 		id, hash, mustChange))
 }
 
-func (s *Store) DeleteUser(ctx context.Context, id int64) error {
-	return affected(s.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, id))
+// DeleteUser removes the user and what belongs to them, the invites they
+// made that nobody has redeemed included: the reference from an invite to
+// its creator would otherwise just be cleared, leaving the invite usable.
+// It returns how many invites that were.
+func (s *Store) DeleteUser(ctx context.Context, id int64) (int64, error) {
+	var invites int64
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// Locked first, as by Recover and AcceptInvite.
+		var one int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, id).Scan(&one); err != nil {
+			return notFound(err)
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM invites WHERE created_by = $1 AND used_at IS NULL`, id)
+		if err != nil {
+			return err
+		}
+		invites = tag.RowsAffected()
+		return affected(tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id))
+	})
+	return invites, err
 }
 
 func (s *Store) SetTOTPPending(ctx context.Context, id int64, enc []byte) error {
@@ -134,8 +161,9 @@ func (s *Store) EnableTOTP(ctx context.Context, id int64, enc []byte, lastStep i
 // DisableTOTP removes the user's TOTP. It returns ErrLastLogin instead if
 // keepOne is set and TOTP is the user's last second factor (no key). The
 // check holds the same row lock as DeleteWebAuthnCredential, so the two
-// cannot each take the other's factor for the one that stays.
-func (s *Store) DisableTOTP(ctx context.Context, id int64, keepOne bool) error {
+// cannot each take the other's factor for the one that stays. keepSession
+// is the session asking for it (see lastFactorGone).
+func (s *Store) DisableTOTP(ctx context.Context, id int64, keepOne bool, keepSession []byte) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var one int
 		if err := tx.QueryRow(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, id).Scan(&one); err != nil {
@@ -153,10 +181,22 @@ func (s *Store) DisableTOTP(ctx context.Context, id int64, keepOne bool) error {
 			return err
 		}
 		if keys == 0 {
-			return clearSessionMFA(ctx, tx, id)
+			return lastFactorGone(ctx, tx, id, keepSession)
 		}
 		return nil
 	})
+}
+
+// lastFactorGone is what follows when a user removes their last second
+// factor: the account is now easier to get into, so every session but the
+// one that asked for it (keep, nil for none) ends, and that one stops
+// vouching for a factor that is gone.
+func lastFactorGone(ctx context.Context, tx pgx.Tx, userID int64, keep []byte) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1 AND ($2::bytea IS NULL OR id_hash <> $2)`,
+		userID, keep); err != nil {
+		return err
+	}
+	return clearSessionMFA(ctx, tx, userID)
 }
 
 // clearSessionMFA marks the user's sessions as not having presented a second
@@ -224,11 +264,15 @@ func (s *Store) LinkOIDC(ctx context.Context, userID int64, issuer, subject stri
 	return err
 }
 
-// UnlinkOIDC removes a linked identity. It returns ErrLastLogin instead if
-// that would leave the user with no way to log in (no password and no other
-// linked identity).
-func (s *Store) UnlinkOIDC(ctx context.Context, userID int64, issuer, subject string) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+// UnlinkOIDC removes a linked identity. With keepLogin it returns
+// ErrLastLogin instead if that would leave the user with no way to log in
+// (no password and no other linked identity). Sessions do not record the
+// identity they were started through, so every session of the user that came
+// from a login provider ends with it, except keepSession (the one asking,
+// nil for none); it returns how many those were.
+func (s *Store) UnlinkOIDC(ctx context.Context, userID int64, issuer, subject string, keepLogin bool, keepSession []byte) (int64, error) {
+	var sessions int64
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		// Lock the user row so concurrent unlinks cannot both pass the check.
 		var hasPassword bool
 		if err := tx.QueryRow(ctx, `SELECT password_hash <> '' FROM users WHERE id = $1 FOR UPDATE`, userID).
@@ -244,11 +288,20 @@ func (s *Store) UnlinkOIDC(ctx context.Context, userID int64, issuer, subject st
 		if err := affected(tag, err); err != nil {
 			return err
 		}
-		if !hasPassword && n <= 1 {
+		if keepLogin && !hasPassword && n <= 1 {
 			return ErrLastLogin // rolls the delete back
 		}
-		return nil
+		tag, err = tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1 AND auth_method = 'oidc'
+			AND ($2::bytea IS NULL OR id_hash <> $2)`, userID, keepSession)
+		if err != nil {
+			return err
+		}
+		sessions = tag.RowsAffected()
+		// A login through the identity that still waits for its second factor.
+		_, err = tx.Exec(ctx, `UPDATE users SET auth_epoch = auth_epoch + 1 WHERE id = $1`, userID)
+		return err
 	})
+	return sessions, err
 }
 
 func (s *Store) OIDCIdentities(ctx context.Context, userID int64) ([]OIDCIdentity, error) {

@@ -83,6 +83,14 @@ func (s *Server) authenticateToken(w http.ResponseWriter, r *http.Request, raw s
 		httpx.ErrorCode(w, http.StatusForbidden, "address_not_allowed", "this API token may not be used from this address")
 		return nil, false
 	}
+	// A password someone else chose locks the account until its user has
+	// replaced it. That holds for the account's tokens as for its sessions,
+	// or a token made earlier would be a way round a reset.
+	if user.MustChangePassword {
+		httpx.ErrorCode(w, http.StatusForbidden, "password_change_required",
+			"the account's password must be changed before its API tokens can be used")
+		return nil, false
+	}
 	if spec.tokenCap == "" {
 		httpx.ErrorCode(w, http.StatusForbidden, "token_not_accepted", "this endpoint does not accept API tokens")
 		return nil, false

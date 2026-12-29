@@ -87,8 +87,9 @@ func (s *Store) UseWebAuthnCredential(ctx context.Context, id []byte, credential
 
 // DeleteWebAuthnCredential removes one of the user's keys. It returns
 // ErrLastLogin instead if keepOne is set and it is the user's last second
-// factor (no TOTP and no other key).
-func (s *Store) DeleteWebAuthnCredential(ctx context.Context, userID int64, id []byte, keepOne bool) error {
+// factor (no TOTP and no other key). keepSession is the session asking for
+// it (see lastFactorGone).
+func (s *Store) DeleteWebAuthnCredential(ctx context.Context, userID int64, id []byte, keepOne bool, keepSession []byte) error {
 	return pgx.BeginFunc(ctx, s.pool, func(q pgx.Tx) error {
 		var hasTOTP bool
 		if err := q.QueryRow(ctx, `SELECT totp_secret IS NOT NULL FROM users WHERE id = $1 FOR UPDATE`, userID).
@@ -107,23 +108,8 @@ func (s *Store) DeleteWebAuthnCredential(ctx context.Context, userID int64, id [
 			return ErrLastLogin // rolls the delete back
 		}
 		if !hasTOTP && n <= 1 {
-			return clearSessionMFA(ctx, q, userID)
+			return lastFactorGone(ctx, q, userID, keepSession)
 		}
 		return nil
-	})
-}
-
-// ResetSecondFactors removes the user's TOTP and all security keys and
-// passkeys (account recovery by an admin or the CLI).
-func (s *Store) ResetSecondFactors(ctx context.Context, userID int64) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0 WHERE id = $1`, userID)
-		if err := affected(tag, err); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `DELETE FROM webauthn_credentials WHERE user_id = $1`, userID); err != nil {
-			return err
-		}
-		return clearSessionMFA(ctx, tx, userID)
 	})
 }
