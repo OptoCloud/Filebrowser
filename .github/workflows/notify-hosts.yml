@@ -9,6 +9,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: notify-hosts
+  cancel-in-progress: false
+
 jobs:
   notify:
     if: >-
@@ -20,8 +24,26 @@ jobs:
     steps:
       - name: Request a deployment check
         env:
-          GH_TOKEN: ${{ secrets.HOSTS_DISPATCH_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.HOSTS_DEPLOY_KEY }}
           TARGET: ${{ vars.HOSTS_REPOSITORY }}
+        shell: bash
         run: |
-          gh api --method POST "repos/$TARGET/dispatches" \
-            -f event_type=deployment-source -f 'client_payload[source]=filebrowser'
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$dir/key"
+          unset DEPLOY_KEY
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i $dir/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$dir/known_hosts"
+          git init --quiet --bare "$dir/repo"
+          cd "$dir/repo"
+          git remote add origin "git@github.com:$TARGET.git"
+          git fetch --quiet --no-tags --depth=1 --filter=tree:0 origin refs/heads/master
+          ref=refs/tags/deploy-signal-filebrowser
+          # Clear a stale signal if an earlier run stopped before cleanup.
+          if git ls-remote --exit-code origin "$ref" >/dev/null; then
+            git push --quiet origin ":$ref"
+          fi
+          git push --quiet origin "FETCH_HEAD:$ref"
+          git push --quiet origin ":$ref"
