@@ -1,0 +1,27 @@
+name: Notify Hosts
+on:
+  # Releases created with GITHUB_TOKEN do not trigger release workflows.
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      vars.HOSTS_REPOSITORY != '' &&
+      (github.event_name == 'release' && !github.event.release.prerelease ||
+       github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Request a deployment check
+        env:
+          GH_TOKEN: ${{ secrets.HOSTS_DISPATCH_TOKEN }}
+          TARGET: ${{ vars.HOSTS_REPOSITORY }}
+        run: |
+          gh api --method POST "repos/$TARGET/dispatches" \
+            -f event_type=deployment-source -f 'client_payload[source]=filebrowser'
